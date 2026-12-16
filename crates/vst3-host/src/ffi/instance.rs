@@ -218,18 +218,31 @@ impl Instance {
         v.is_finite().then(|| v.clamp(0.0, 1.0))
     }
 
-    /// The parameter each MIDI controller drives on channel 1 (`IMidiMapping`), indexed by VST3's
-    /// controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`]. Main thread only.
-    pub fn midi_mapping(&self) -> Vec<Option<u32>> {
-        let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else { return Vec::new() };
-        (0..=PITCH_BEND)
-            .map(|n| {
-                let mut id: sv::ParamID = 0;
-                let n = i16::try_from(n).unwrap_or(0);
-                // SAFETY: valid mapping interface on the main thread; `id` is a local.
-                ok(unsafe { m.getMidiControllerAssignment(0, 0, n, &mut id) }).then_some(id)
-            })
-            .collect()
+    /// The parameter each MIDI controller drives per MIDI channel (`0..16`, `IMidiMapping`),
+    /// indexed by VST3's controller numbers: CCs 0–127, then [`AFTERTOUCH`] and [`PITCH_BEND`].
+    /// Main thread only.
+    pub fn midi_mapping(&self) -> [Vec<Option<u32>>; 16] {
+        let Some(m) = self.controller.as_ref().and_then(|c| c.cast::<sv::IMidiMapping>()) else {
+            return std::array::from_fn(|_| Vec::new());
+        };
+        std::array::from_fn(|ch| {
+            let ch = i16::try_from(ch).unwrap_or(0);
+            (0..=PITCH_BEND)
+                .map(|n| {
+                    let mut id: sv::ParamID = 0;
+                    let n = i16::try_from(n).unwrap_or(0);
+                    // SAFETY: valid mapping interface on the main thread; `id` is a local.
+                    ok(unsafe { m.getMidiControllerAssignment(0, ch, n, &mut id) }).then_some(id)
+                })
+                .collect()
+        })
+    }
+
+    /// The parameter flagged `kIsProgramChange` (preset / program change via MIDI `0xC0`), if the
+    /// plugin exposes one, together with its `step_count`. Main thread only.
+    pub fn program_change_param(&self) -> Option<(u32, i32)> {
+        let flag = sv::ParameterInfo_::ParameterFlags_::kIsProgramChange as i32;
+        self.params().into_iter().find(|p| (p.flags & flag) != 0).map(|p| (p.id, p.step_count))
     }
 
     pub fn value_text(&self, id: u32, normalized: f64) -> Option<String> {
@@ -349,11 +362,12 @@ impl Instance {
             outputs: (0..nout).map(|i| self.bus_channels(dout, i)).collect::<Result<_, _>>()?,
             event_input: self.bus_count(event, din) > 0,
         };
-        // Main buses on, aux buses off (VST3 still gets buffers for every bus).
+        // Main buses on; also activate the first aux input bus (index 1) for sidechain keying.
         for (dir, n) in [(din, nin), (dout, nout)] {
             for i in 0..n {
+                let enable = i == 0 || (dir == din && i == 1);
                 // SAFETY: valid component; index below the bus count.
-                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(i == 0)) };
+                unsafe { self.component.activateBus(audio as sv::MediaType, dir as sv::BusDirection, i, u8::from(enable)) };
             }
         }
         if layout.event_input {

@@ -54,7 +54,7 @@
 //! notes and the pedal that port holds are released there, since their note-off may be among
 //! what was lost. A key that is still down stays silent until it is played again.
 
-use soundcraft_dsp::Plugin;
+use super::midi::MidiTarget;
 use soundcraft_model::{MidiInput, Track};
 use std::sync::OnceLock;
 
@@ -368,7 +368,7 @@ impl LiveNotes {
     /// holds it. When note-offs of the clips for it were held back in this block, where it ends
     /// is settled after the block's live events ([`Self::settle_clip_offs`]): the key may go
     /// down again before the clip's note would have ended.
-    fn end_note(&mut self, inst: &mut dyn Plugin, at: usize, note: u8) {
+    fn end_note(&mut self, inst: &mut dyn MidiTarget, at: usize, note: u8) {
         if self.sounding(note) {
             return;
         }
@@ -388,7 +388,7 @@ impl LiveNotes {
     /// instrument gets to release it before the new press), and when the clips held nothing by
     /// then, the note ends where the key went up. Held back note-offs that come later stay held
     /// back: the key is down again.
-    fn press_settles_clip_offs(&mut self, inst: &mut dyn Plugin, at: usize, note: u8) {
+    fn press_settles_clip_offs(&mut self, inst: &mut dyn MidiTarget, at: usize, note: u8) {
         let n = self.clip_offs_len;
         let Some(released) = self.clip_offs.iter().take(n).filter(|(pitch, ..)| *pitch == note).map(|(.., r)| *r).filter(|r| *r != usize::MAX).max()
         else {
@@ -416,7 +416,7 @@ impl LiveNotes {
     /// pitch nobody holds, the clips' note-offs from where the last key went up are sent where
     /// they were: the clip's note lasts as long as the clip says, and a gap between two clip
     /// notes stays. When they were all earlier than that, the note ends where the key went up.
-    pub(crate) fn settle_clip_offs(&mut self, inst: &mut dyn Plugin) {
+    pub(crate) fn settle_clip_offs(&mut self, inst: &mut dyn MidiTarget) {
         let offs = self.clip_offs;
         let n = std::mem::take(&mut self.clip_offs_len);
         for (i, &(note, _, released)) in offs.iter().take(n).enumerate() {
@@ -443,7 +443,7 @@ impl LiveNotes {
     /// controllers the clips gave a value, bit `n` for CC `n`): the volume and the pan that a
     /// live source which is gone had set go back to MIDI's defaults, unless the clips or a live
     /// source that is still there say otherwise. See "Controllers" in the module text.
-    pub(crate) fn restore_defaults(&mut self, from_clips: u128, inst: &mut dyn Plugin) {
+    pub(crate) fn restore_defaults(&mut self, from_clips: u128, inst: &mut dyn MidiTarget) {
         let owed = std::mem::take(&mut self.defaults_owed);
         let live = self.ctrls.iter().filter(|c| c.msg.status != 0).fold(0, |m, c| m | kept_by_reset(&c.msg));
         for (cc, default, bit) in KEPT_BY_RESET {
@@ -496,7 +496,7 @@ impl LiveNotes {
     /// what they hold ends now. Owners it still takes stay. The shared place goes when the input
     /// no longer takes any one of the owners in it. True when a controller one of them set was
     /// forgotten ([`Self::forget_controllers`]).
-    fn drop_unaccepted(&mut self, input: &MidiInput<'_>, ports: Option<&MidiPorts>, inst: &mut dyn Plugin) -> bool {
+    fn drop_unaccepted(&mut self, input: &MidiInput<'_>, ports: Option<&MidiPorts>, inst: &mut dyn MidiTarget) -> bool {
         if self.active() {
             self.drop_owners(inst, 0, |o| !o.accepted(input, ports));
         }
@@ -544,7 +544,7 @@ impl LiveNotes {
     /// Send the instrument the controller values of the live sources that are left, after its
     /// controllers were reset to what the clips say: in the order they arrived, so that a
     /// controller several sources set ends at the newest of their values.
-    pub(crate) fn resend_controllers(&self, inst: &mut dyn Plugin) {
+    pub(crate) fn resend_controllers(&self, inst: &mut dyn MidiTarget) {
         let mut after = 0u64;
         // The table is small: take the next oldest each time instead of sorting a copy.
         while let Some(c) = self.ctrls.iter().filter(|c| c.msg.status != 0 && c.order > after).min_by_key(|c| c.order) {
@@ -556,7 +556,7 @@ impl LiveNotes {
     /// Before the block's events are played: let go of what the ports in `lost` hold
     /// ([`Self::release_ports`]) and of the owners `t` no longer listens to. True when the
     /// instrument's controllers have to be set again, as one of those sources had set some.
-    pub(crate) fn reconcile(&mut self, t: &Track, lost: u64, ports: Option<&MidiPorts>, inst: &mut dyn Plugin) -> bool {
+    pub(crate) fn reconcile(&mut self, t: &Track, lost: u64, ports: Option<&MidiPorts>, inst: &mut dyn MidiTarget) -> bool {
         let lost = self.release_ports(lost, inst);
         let stale = self.drop_unaccepted(&MidiInput::of(&t.mixer.input), ports, inst) || lost;
         if stale {
@@ -608,7 +608,7 @@ impl LiveNotes {
 
     /// Let go of everything the owners picked by `which` hold; a pitch another owner still holds
     /// keeps sounding.
-    fn drop_owners(&mut self, inst: &mut dyn Plugin, at: usize, which: impl Fn(&Owner) -> bool) {
+    fn drop_owners(&mut self, inst: &mut dyn MidiTarget, at: usize, which: impl Fn(&Owner) -> bool) {
         let mut freed = NoteSet::default();
         for o in self.owners.iter_mut().filter(|o| o.used && which(o)) {
             freed = freed.union(&o.down).union(&o.sustained);
@@ -621,7 +621,7 @@ impl LiveNotes {
 
     /// Release what live input started, leaving notes from clips alone. True when live input
     /// also moved the instrument's controllers: the caller chases them back to the clips' values.
-    pub(crate) fn release(&mut self, inst: &mut dyn Plugin) -> bool {
+    pub(crate) fn release(&mut self, inst: &mut dyn MidiTarget) -> bool {
         self.drop_owners(inst, 0, |_| true);
         self.settle_clip_offs(inst);
         self.defaults_owed = self.kept_set();
@@ -637,7 +637,7 @@ impl LiveNotes {
     /// (it does not know whose are whose); the loss of a port that is not in it leaves the notes
     /// of the others there alone. True when a controller one of those ports set was forgotten
     /// ([`Self::forget_controllers`]).
-    pub(crate) fn release_ports(&mut self, lost: u64, inst: &mut dyn Plugin) -> bool {
+    pub(crate) fn release_ports(&mut self, lost: u64, inst: &mut dyn MidiTarget) -> bool {
         if lost == 0 {
             return false;
         }
@@ -651,7 +651,21 @@ impl LiveNotes {
     }
 
     /// Play the block's events that `t` listens to, after [`Self::reconcile`].
-    pub(crate) fn play(&mut self, t: &Track, inst: &mut dyn Plugin, events: &[LiveMidi], ports: Option<&MidiPorts>, frames: usize) {
+    pub(crate) fn play(&mut self, t: &Track, inst: &mut dyn MidiTarget, events: &[LiveMidi], ports: Option<&MidiPorts>, frames: usize) {
+        self.play_mpe(t, inst, events, ports, frames, false);
+    }
+
+    /// Like [`Self::play`], preserving per-note MIDI channels and per-channel pitch bend / CC74 /
+    /// pressure when `mpe` is enabled on the track.
+    pub(crate) fn play_mpe(
+        &mut self,
+        t: &Track,
+        inst: &mut dyn MidiTarget,
+        events: &[LiveMidi],
+        ports: Option<&MidiPorts>,
+        frames: usize,
+        mpe: bool,
+    ) {
         let input = MidiInput::of(&t.mixer.input);
         for e in events {
             let channel = e.channel();
@@ -660,13 +674,14 @@ impl LiveNotes {
             }
             let at = usize::try_from(e.offset).unwrap_or(0).min(frames.saturating_sub(1));
             let (d1, d2) = (e.data1 & 0x7F, e.data2 & 0x7F);
+            let out_ch = if mpe || t.kind == soundcraft_model::TrackKind::Midi { channel } else { 0 };
             match e.status & 0xF0 {
                 0x90 if d2 > 0 => {
                     let Some(o) = self.place(e.port, channel).and_then(|i| self.owners.get_mut(i)) else { continue };
                     o.down.set(d1, true);
                     o.sustained.set(d1, false);
                     self.press_settles_clip_offs(inst, at, d1);
-                    inst.note_on(at, d1, d2);
+                    inst.note_on_ch(at, out_ch, d1, d2);
                 }
                 0x80 | 0x90 => {
                     let Some(o) = self.find(e.port, channel).and_then(|i| self.owners.get_mut(i)) else { continue };
@@ -679,7 +694,11 @@ impl LiveNotes {
                         continue;
                     }
                     o.settle();
-                    self.end_note(inst, at, d1);
+                    if mpe {
+                        inst.note_off_ch(at, out_ch, d1);
+                    } else {
+                        self.end_note(inst, at, d1);
+                    }
                 }
                 // Sustain pedal down: the owner needs a place to keep it.
                 0xB0 if d1 == 64 && d2 >= 64 => {
@@ -694,7 +713,11 @@ impl LiveNotes {
                     o.pedal = false;
                     o.settle();
                     for note in freed.notes() {
-                        self.end_note(inst, at, note);
+                        if mpe {
+                            inst.note_off_ch(at, out_ch, note);
+                        } else {
+                            self.end_note(inst, at, note);
+                        }
                     }
                 }
                 // All Sound Off, All Notes Off: channel messages, so for this owner.
@@ -709,7 +732,7 @@ impl LiveNotes {
                 status @ (0xA0 | 0xB0 | 0xC0 | 0xD0 | 0xE0) if status != 0xB0 || d1 < 120 => {
                     // Program change and channel pressure have one data byte.
                     let d2 = if matches!(status, 0xC0 | 0xD0) { 0 } else { d2 };
-                    inst.midi(at, [status, d1, d2]);
+                    inst.midi_ch(at, [status | out_ch, d1, d2]);
                     self.controllers = true;
                     // Poly aftertouch belongs to a key and is not kept.
                     if status != 0xA0 {
@@ -726,7 +749,7 @@ impl LiveNotes {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use soundcraft_dsp::PluginInfo;
+    use soundcraft_dsp::{Plugin, PluginInfo};
 
     /// An instrument that writes down the notes it is sent, `(on, pitch)`, and the other messages.
     #[derive(Default)]

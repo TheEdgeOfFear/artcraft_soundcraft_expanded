@@ -45,6 +45,12 @@ impl SoundApp {
         self.play_loop = looped.filter(|l| soundcraft_playback::loops(*l));
         self.engine.transport.playing = true;
         self.engine.transport.position = from;
+        self.midi_out_last_pos = from;
+        self.midi_out_clock_accum = 0.0;
+        self.sync_midi_out_port();
+        if self.ui.audio.midi_clock_out {
+            self.midi_out.send_start();
+        }
         self.last_write_at = i64::MIN;
         // A fresh start resumes the playhead follow: clear a manual hold and
         // re-sync the follow tracker so the current view is not mistaken for
@@ -67,6 +73,10 @@ impl SoundApp {
         self.play_loop = None;
         self.engine.transport.playing = false;
         self.engine.transport.recording = false;
+        if self.ui.audio.midi_clock_out {
+            self.midi_out.send_stop();
+        }
+        self.midi_out.all_notes_off();
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -273,13 +283,18 @@ impl SoundApp {
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
         let tracks = takes.len().max(1);
-        let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
+        let mut plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
             punch: self.punch,
             rate: 0,
             takes: Vec::new(),
         });
+        if self.ui.audio.recording_offset_tenths_ms != 0 {
+            let sr = self.engine.session().sample_rate.as_f64();
+            let offset_samples = (f64::from(self.ui.audio.recording_offset_tenths_ms) * 0.0001 * sr).round() as i64;
+            plan.start = plan.start.saturating_add(offset_samples).max(0);
+        }
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
@@ -579,6 +594,104 @@ impl SoundApp {
                 feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
             }
             feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
+        }
+        self.tick_midi_out();
+    }
+
+    fn tick_midi_out(&mut self) {
+        if self.engine.transport.playing {
+            let cur = self.engine.transport.position;
+            let prev = self.midi_out_last_pos;
+            self.pump_midi_out(prev, cur);
+            self.midi_out_last_pos = cur;
+        }
+    }
+
+    /// Ensures `self.midi_out` is connected to `self.ui.audio.midi_out_port` if configured.
+    pub(crate) fn sync_midi_out_port(&mut self) {
+        let want = self.ui.audio.midi_out_port.as_deref();
+        if self.midi_out.connected_port() != want {
+            match want {
+                Some(name) if !name.is_empty() => {
+                    let _ = self.midi_out.connect(name);
+                }
+                _ => self.midi_out.disconnect(),
+            }
+        }
+    }
+
+    /// Dispatches MIDI clip events (Program Change, CC, Notes) on hardware-MIDI-out tracks and
+    /// optional 24-PPQN MIDI Clock pulses across `[prev, cur)`.
+    fn pump_midi_out(&mut self, prev: Samples, cur: Samples) {
+        if cur <= prev {
+            return;
+        }
+        self.sync_midi_out_port();
+        if self.midi_out.connected_port().is_none() {
+            return;
+        }
+        let s = self.engine.session();
+        let sr = s.sample_rate.as_f64().max(1.0);
+        let prev_tick = s.tempo.samples_to_ticks(prev, s.sample_rate);
+        let cur_tick = s.tempo.samples_to_ticks(cur, s.sample_rate);
+        let bpm = s.tempo.tempo_at_tick(cur_tick).max(20.0);
+        if self.ui.audio.midi_clock_out {
+            let secs = (cur - prev) as f64 / sr;
+            let pulses = secs * (bpm / 60.0) * 24.0;
+            self.midi_out_clock_accum += pulses;
+            let send_n = (self.midi_out_clock_accum.floor() as usize).min(24);
+            self.midi_out_clock_accum -= send_n as f64;
+            for _ in 0..send_n {
+                self.midi_out.send_clock_tick();
+            }
+        }
+        let mut msgs: Vec<[u8; 3]> = Vec::new();
+        let mut pcs: Vec<(u8, u8)> = Vec::new();
+        for t in &s.tracks {
+            if t.inactive || t.mixer.mute || !t.kind.is_midi() {
+                continue;
+            }
+            let sends_hw = matches!(&t.mixer.output, soundcraft_model::Route::Hardware(h) if h.starts_with("MIDIOUT:"));
+            if !sends_hw {
+                continue;
+            }
+            for clip in t.clips() {
+                if clip.muted {
+                    continue;
+                }
+                let soundcraft_model::ClipContent::Midi { sequence: seq } = &clip.content else { continue };
+                let clip_start_tick = s.tempo.samples_to_ticks(clip.start, s.sample_rate);
+                for n in &seq.notes {
+                    let on_t = clip_start_tick.saturating_add(n.start);
+                    let off_t = on_t.saturating_add(n.length);
+                    if on_t >= prev_tick && on_t < cur_tick {
+                        msgs.push([0x90 | (n.channel & 0x0F), n.pitch & 0x7F, n.velocity & 0x7F]);
+                    }
+                    if off_t >= prev_tick && off_t < cur_tick {
+                        msgs.push([0x80 | (n.channel & 0x0F), n.pitch & 0x7F, 0]);
+                    }
+                }
+                for c in &seq.ctrls {
+                    let t_at = clip_start_tick.saturating_add(c.tick);
+                    if t_at >= prev_tick && t_at < cur_tick {
+                        match c.kind {
+                            soundcraft_midi::CtrlKind::Program => {
+                                pcs.push((c.channel & 0x0F, (c.value.clamp(0, 127)) as u8));
+                            }
+                            soundcraft_midi::CtrlKind::Cc(cc) => {
+                                msgs.push([0xB0 | (c.channel & 0x0F), cc & 0x7F, (c.value.clamp(0, 127)) as u8]);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+        for (ch, prog) in pcs {
+            self.midi_out.send_program_change(ch, prog);
+        }
+        for m in msgs {
+            self.midi_out.send(&m);
         }
     }
 }

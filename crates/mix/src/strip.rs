@@ -2,7 +2,7 @@ use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
-use super::midi::{chase_controllers, schedule_notes};
+use super::midi::{MidiBuffer, MidiTarget, chase_controllers, is_mpe, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
 use super::send_automation::SignalAge;
@@ -13,10 +13,11 @@ use super::{
 use std::collections::HashMap;
 use std::sync::Arc;
 
-/// A bus: its format and one buffer per channel.
+/// A bus: its format, one buffer per channel, and MIDI events routed onto it for this block.
 pub(crate) struct BusBuf {
     pub(crate) fmt: ChannelFormat,
     pub(crate) buf: Vec<Vec<f32>>,
+    pub(crate) midi: MidiBuffer,
     /// Age shared by the routed contributions in this block, or Mixed when they differ.
     pub(crate) age: SignalAge,
 }
@@ -36,12 +37,14 @@ pub(crate) struct PluginSlot {
     /// rest of the session, so a plugin that always fails stops oscillating the track's latency
     /// (and the compensation reallocations that go with it) on every stop or seek (#919).
     pub(crate) retried: bool,
+    /// Optional external sidechain key bus (cached during `sync` for zero-alloc audio-thread lookup).
+    pub(crate) sidechain_bus: Option<BusId>,
 }
 
 #[cfg(test)]
 impl PluginSlot {
     pub(crate) fn test_instance(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
-        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }
+        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false, sidechain_bus: None }
     }
 }
 
@@ -85,6 +88,7 @@ pub(crate) struct Strip {
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
     pub(crate) outbuf: Vec<Vec<f32>>,
+    pub(crate) midi_buf: MidiBuffer,
     pub(crate) failures: PluginFailures,
 }
 
@@ -185,6 +189,7 @@ impl Strip {
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
             outbuf: Vec::new(),
+            midi_buf: MidiBuffer::new(),
             failures: PluginFailures::default(),
         }
     }
@@ -231,7 +236,16 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
+        Some(PluginSlot {
+            id: ins.plugin.clone(),
+            ch,
+            plugin,
+            applied: Vec::new(),
+            lanes: Vec::new(),
+            failed: false,
+            retried: false,
+            sidechain_bus: None,
+        })
     }
 }
 
@@ -318,11 +332,14 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
-/// An aux or folder reads the bus its input is routed from.
+/// An aux or folder reads the audio and MIDI of the bus its input is routed from.
 fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, frames: usize) -> SignalAge {
     if let Route::Bus(b) = &t.mixer.input
         && let Some(src) = busses.get(b)
     {
+        if !src.midi.is_empty() {
+            strip.midi_buf.extend_from(&src.midi);
+        }
         let input_age = src.age.input();
         let (ns, nd) = (src.buf.len(), strip.buf.len());
         let dst_fmt = strip_format(t, nd);
@@ -344,9 +361,71 @@ fn read_aux_bus(t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, f
     SignalAge::Known(0)
 }
 
-/// Render the track's instrument into the strip.
+/// Release any clip notes currently held by the track into `strip.midi_buf`, except pitches still
+/// held by live MIDI input.
+fn release_clip_notes(strip: &mut Strip, release_sustain: bool) {
+    for note in strip.held.drain(..) {
+        if !strip.live.holds(note) {
+            strip.midi_buf.note_off(0, note);
+        }
+    }
+    if release_sustain {
+        strip.midi_buf.midi(0, [0xB0, 64, 0]);
+    }
+}
+
+/// Collect a MIDI or instrument track's clip and live MIDI events for this block into
+/// `strip.midi_buf`. Runs even when the track has no instrument plugin so pure MIDI tracks can
+/// route MIDI to busses and trigger insert plugins on bus/aux tracks.
+fn collect_track_midi(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput<'_>, blk: Block) {
+    let Block { pos, frames, .. } = blk;
+    let chase = std::mem::take(&mut strip.chase);
+    let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
+    if chased {
+        let from_clips = chase_controllers(s, t, pos, &mut strip.midi_buf);
+        strip.live.restore_defaults(from_clips, &mut strip.midi_buf);
+    }
+    strip.live.begin_block();
+    if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, &mut strip.midi_buf) {
+        let from_clips = chase_controllers(s, t, pos, &mut strip.midi_buf);
+        strip.live.restore_defaults(from_clips, &mut strip.midi_buf);
+        strip.live.resend_controllers(&mut strip.midi_buf);
+        chased = true;
+    }
+    if !live.monitor_only && !strip.muted {
+        schedule_notes(s, t, pos, frames, &mut strip.midi_buf, &mut strip.held, &mut strip.live, chase);
+        strip.clips_played = true;
+    } else {
+        let drop_sustain = std::mem::take(&mut strip.clips_played) || chased;
+        release_clip_notes(strip, drop_sustain);
+    }
+    strip.live.set_clip_notes(&strip.held);
+    if midi_thru(t) {
+        strip.live.play_mpe(t, &mut strip.midi_buf, live.midi, live.ports, frames, is_mpe(s, t));
+    } else if strip.live.touched() && strip.live.release(&mut strip.midi_buf) {
+        strip.restore_controllers = true;
+    }
+}
+
+/// Feed live MIDI input directly into an armed or input-monitored aux/folder track so MIDI-triggered
+/// inserts on a bus track can also be played live without a separate MIDI track.
+fn collect_aux_live_midi(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usize) {
+    if !midi_thru(t) && !strip.live.touched() {
+        return;
+    }
+    strip.live.begin_block();
+    if midi_thru(t) {
+        let _ = strip.live.reconcile(t, live.midi_lost, live.ports, &mut strip.midi_buf);
+        strip.live.play(t, &mut strip.midi_buf, live.midi, live.ports, frames);
+    } else {
+        let _ = strip.live.release(&mut strip.midi_buf);
+    }
+}
+
+/// Render the track's instrument into the strip after collecting its MIDI events into `strip.midi_buf`.
 fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput<'_>, blk: Block, transport: &Transport) {
     let Block { pos, frames, .. } = blk;
+    collect_track_midi(s, t, strip, live, blk);
     if let Some(inst) = strip.instrument.as_mut().filter(|i| !i.failed) {
         // #152: push the instrument's stored parameter values into the live plugin
         // before processing, the same way inserts do below. Without this, the values
@@ -357,57 +436,8 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             apply_params(inst, ins, t, INSTRUMENT_SLOT, pos);
         }
         inst.plugin.set_transport(transport);
-        // Whether the clips' controller values were sent to the instrument for this block.
-        // A start or seek: notes already sounding are struck again too (not when only a live
-        // source went away, below; those notes are still held).
-        let chase = std::mem::take(&mut strip.chase);
-        let mut chased = chase | std::mem::take(&mut strip.restore_controllers);
-        if chased {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
-        }
-        // Live sources that went away (a port that lost input, an input the track no longer
-        // listens to) let go first, before anything of this block reaches the instrument. The
-        // clip notes are the ones held when the block starts (told at the end of the last one).
-        // When such a source had moved the instrument's controllers and the track still plays
-        // live input, nothing else would set them back: the clips' values as they stand at the
-        // start of the block, then those of the devices that are still there. The clips' own
-        // events of this block come after that, so a controller a clip changes right at the
-        // start of the block keeps its new value.
-        strip.live.begin_block();
-        if midi_thru(t) && strip.live.reconcile(t, live.midi_lost, live.ports, inst.plugin.as_mut()) {
-            let from_clips = chase_controllers(s, t, pos, inst);
-            strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
-            strip.live.resend_controllers(inst.plugin.as_mut());
-            chased = true;
-        }
-        if !live.monitor_only {
-            schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
-            strip.clips_played = true;
-        } else {
-            // Stopped: the clips are silent, only live MIDI input plays. Playback that ran to its
-            // end left the clips' notes without their note-offs: end them here, except a pitch a
-            // live key still holds.
-            for note in strip.held.drain(..) {
-                if !strip.live.holds(note) {
-                    inst.plugin.note_off(0, note);
-                }
-            }
-            // The clips' sustain pedal goes up too (its own pedal-up will not be played), or the
-            // instrument would hold those notes for good. Live input keeps its pedal in
-            // `strip.live`, not on the instrument, so keys held live are not released by this.
-            // The same after the clips' controllers were sent again while stopped (a live device
-            // went away): a pedal the clips hold down there has no pedal-up coming either.
-            if std::mem::take(&mut strip.clips_played) || chased {
-                inst.plugin.midi(0, [0xB0, 64, 0]);
-            }
-        }
-        strip.live.set_clip_notes(&strip.held);
-        if midi_thru(t) {
-            strip.live.play(t, inst.plugin.as_mut(), live.midi, live.ports, frames);
-        } else if strip.live.touched() && strip.live.release(inst.plugin.as_mut()) {
-            // Live controllers moved the instrument: the next block sets them from the clips.
-            strip.restore_controllers = true;
+        if !strip.midi_buf.is_empty() {
+            strip.midi_buf.deliver(inst.plugin.as_mut());
         }
         if strip.buf.len() >= 2 {
             inst.plugin.process(&mut strip.buf, frames);
@@ -428,8 +458,17 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
     }
 }
 
-/// Run the active inserts in order; records their latency and the first gain reduction.
-fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, input_age: SignalAge) {
+/// Run the active inserts in order; delivers any MIDI and sidechain bus audio to each insert and
+/// records their latency and the first gain reduction.
+fn run_inserts(
+    t: &Track,
+    strip: &mut Strip,
+    busses: &HashMap<BusId, BusBuf>,
+    plugin_midi: &HashMap<(TrackId, usize), MidiBuffer>,
+    blk: Block,
+    transport: &Transport,
+    input_age: SignalAge,
+) {
     let Block { pos, frames, .. } = blk;
     let mut gr = 0.0f32;
     let inst_latency = strip.instrument.as_ref().filter(|i| !i.failed).map_or(0, |i| i.plugin.latency());
@@ -442,6 +481,16 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
         apply_params(slot, ins, t, i, pos);
         slot.plugin.set_transport(transport);
+        if !strip.midi_buf.is_empty() {
+            strip.midi_buf.deliver(slot.plugin.as_mut());
+        }
+        if let Some(direct) = plugin_midi.get(&(t.id, i))
+            && !direct.is_empty()
+        {
+            direct.deliver(slot.plugin.as_mut());
+        }
+        let sc = slot.sidechain_bus.and_then(|bid| busses.get(&bid)).map(|b| b.buf.as_slice());
+        slot.plugin.set_sidechain(sc, frames);
         slot.plugin.process(&mut strip.buf, frames);
         if contain_failure(slot, &mut strip.buf, frames) {
             strip.failures.record(i);
@@ -525,9 +574,20 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
-pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
+pub(crate) fn process_strip(
+    s: &Session,
+    t: &Track,
+    strip: &mut Strip,
+    busses: &HashMap<BusId, BusBuf>,
+    plugin_midi: &HashMap<(TrackId, usize), MidiBuffer>,
+    live: &LiveInput<'_>,
+    blk: Block,
+) {
     let Block { pos, frames, any_solo } = blk;
     zero_buf(&mut strip.buf, frames);
+    strip.midi_buf.clear();
+    let soloed_out = solo_muted(s, t, any_solo);
+    strip.muted = t.mixer.mute || soloed_out;
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
@@ -536,11 +596,13 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         TrackKind::Audio if live.monitor_only => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
-        // doing so, to release its notes).
-        TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
+        // doing so, or still has clip notes held, to release them).
+        TrackKind::Instrument | TrackKind::Midi
+            if live.monitor_only && !midi_thru(t) && !strip.live.touched() && strip.held.is_empty() && !strip.clips_played => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
+            collect_aux_live_midi(t, strip, live, frames);
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
@@ -551,9 +613,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
-    run_inserts(t, strip, blk, &transport, input_age);
-    let soloed_out = solo_muted(s, t, any_solo);
-    strip.muted = t.mixer.mute || soloed_out;
+    run_inserts(t, strip, busses, plugin_midi, blk, &transport, input_age);
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
         strip.pre.resize_with(strip.buf.len(), Vec::new);
         for (d, src) in strip.pre.iter_mut().zip(strip.buf.iter()) {
@@ -695,7 +755,19 @@ mod apply_params_tests {
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
         let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
+        (
+            PluginSlot {
+                id: "gain".into(),
+                ch: 2,
+                plugin,
+                applied: Vec::new(),
+                lanes: Vec::new(),
+                failed: false,
+                retried: false,
+                sidechain_bus: None,
+            },
+            sets,
+        )
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {

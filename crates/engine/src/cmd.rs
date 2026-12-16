@@ -21,6 +21,7 @@ mod event_more;
 mod file;
 mod health;
 mod instrument;
+pub mod metal;
 mod midi;
 mod mix;
 mod more_util;
@@ -30,11 +31,13 @@ mod query;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
+pub mod stems;
 mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
 mod track_more;
+pub mod transcript;
 mod transport;
 mod video;
 mod view;
@@ -64,7 +67,7 @@ mod panic_probe {
 }
 
 pub use clip_more::is_looped;
-pub use file::bounce_job;
+pub use file::{bounce_job, session_for_batch_job};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
@@ -167,6 +170,9 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
+        v.extend(stems::specs());
+        v.extend(metal::specs());
+        v.extend(transcript::specs());
         v.extend(room_tone::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());

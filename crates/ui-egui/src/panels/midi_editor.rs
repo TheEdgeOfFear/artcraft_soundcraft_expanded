@@ -8,8 +8,135 @@ use soundcraft_model::{ClipContent, ClipId, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
+const DRUM_KEY_W: f32 = 112.0;
 const ROW_H: f32 = 9.0;
+const DRUM_ROW_H: f32 = 14.0;
 const VEL_H: f32 = 64.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrumMap {
+    #[default]
+    Piano,
+    GmDrums,
+    EzDrummer,
+    Ggd,
+    Ssd,
+}
+
+impl DrumMap {
+    fn label(self) -> &'static str {
+        match self {
+            DrumMap::Piano => "Piano Keys",
+            DrumMap::GmDrums => "GM Drums",
+            DrumMap::EzDrummer => "EZ / Superior",
+            DrumMap::Ggd => "GetGood Drums",
+            DrumMap::Ssd => "Steven Slate",
+        }
+    }
+
+    fn is_drum(self) -> bool {
+        self != DrumMap::Piano
+    }
+}
+
+fn drum_row_name(map: DrumMap, pitch: i32) -> Option<&'static str> {
+    match map {
+        DrumMap::Piano => None,
+        DrumMap::GmDrums => match pitch {
+            35 => Some("Kick 2"),
+            36 => Some("Kick 1"),
+            37 => Some("Sidestick"),
+            38 => Some("Snare"),
+            39 => Some("Clap"),
+            40 => Some("Snare Rim"),
+            41 => Some("Floor Tom 2"),
+            42 => Some("Hi-Hat Closed"),
+            43 => Some("Floor Tom 1"),
+            44 => Some("Hi-Hat Pedal"),
+            45 => Some("Low Tom"),
+            46 => Some("Hi-Hat Open"),
+            47 => Some("Mid Tom"),
+            48 => Some("High Tom"),
+            49 => Some("Crash 1"),
+            50 => Some("High Tom 2"),
+            51 => Some("Ride Bow"),
+            52 => Some("China"),
+            53 => Some("Ride Bell"),
+            55 => Some("Splash"),
+            57 => Some("Crash 2"),
+            59 => Some("Ride Edge"),
+            _ => None,
+        },
+        DrumMap::EzDrummer => match pitch {
+            35 => Some("Kick L"),
+            36 => Some("Kick R"),
+            37 => Some("Sidestick"),
+            38 => Some("Snare Center"),
+            39 => Some("Snare Ruff"),
+            40 => Some("Snare Rimshot"),
+            41 => Some("Floor Tom 2"),
+            42 => Some("HH Closed Tip"),
+            43 => Some("Floor Tom 1"),
+            44 => Some("HH Pedal"),
+            45 => Some("Rack Tom 3"),
+            46 => Some("HH Open 1"),
+            47 => Some("Rack Tom 2"),
+            48 => Some("Rack Tom 1"),
+            49 => Some("Crash Left"),
+            51 => Some("Ride Bow"),
+            52 => Some("China"),
+            53 => Some("Ride Bell"),
+            55 => Some("Splash"),
+            57 => Some("Crash Right"),
+            59 => Some("Ride Edge"),
+            60 => Some("HH Open 2"),
+            61 => Some("HH Tight"),
+            _ => None,
+        },
+        DrumMap::Ggd => match pitch {
+            36 => Some("Kick"),
+            37 => Some("Snare Sidestick"),
+            38 => Some("Snare Hit"),
+            40 => Some("Snare Rimshot"),
+            41 => Some("Floor Tom 2"),
+            43 => Some("Floor Tom 1"),
+            45 => Some("Rack Tom 2"),
+            48 => Some("Rack Tom 1"),
+            42 => Some("HH Closed"),
+            44 => Some("HH Pedal"),
+            46 => Some("HH Open"),
+            49 => Some("Crash L"),
+            51 => Some("Ride Bow"),
+            52 => Some("China"),
+            53 => Some("Ride Bell"),
+            55 => Some("Splash"),
+            57 => Some("Crash R"),
+            58 => Some("Stack / Accent"),
+            _ => None,
+        },
+        DrumMap::Ssd => match pitch {
+            36 => Some("Kick"),
+            37 => Some("Snare Sidestick"),
+            38 => Some("Snare Center"),
+            39 => Some("Snare Flam"),
+            40 => Some("Snare Rimshot"),
+            41 => Some("Tom 4 (Floor)"),
+            42 => Some("HH Closed"),
+            43 => Some("Tom 3 (Floor)"),
+            44 => Some("HH Pedal"),
+            45 => Some("Tom 2 (Mid)"),
+            46 => Some("HH Open"),
+            48 => Some("Tom 1 (High)"),
+            49 => Some("Crash 1"),
+            51 => Some("Ride Bow"),
+            52 => Some("China"),
+            53 => Some("Ride Bell"),
+            55 => Some("Splash"),
+            57 => Some("Crash 2"),
+            _ => None,
+        },
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct MidiEditorState {
@@ -19,6 +146,8 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// Active drum map view (`Piano` = standard piano roll).
+    pub drum_map: DrumMap,
 }
 
 impl MidiEditorState {
@@ -143,6 +272,9 @@ struct Roll<'a> {
     scroll: f32,
     grid_ticks: i64,
     rows: i32,
+    row_h: f32,
+    key_w: f32,
+    drum_map: DrumMap,
 }
 
 impl Roll<'_> {
@@ -151,17 +283,18 @@ impl Roll<'_> {
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
-        self.roll.min.y + (127 - pitch) as f32 * ROW_H - self.scroll
+        self.roll.min.y + (127 - pitch) as f32 * self.row_h - self.scroll
     }
 
     fn pitch_at(&self, y: f32) -> i32 {
-        127 - ((y - self.roll.min.y + self.scroll) / ROW_H).floor() as i32
+        127 - ((y - self.roll.min.y + self.scroll) / self.row_h).floor() as i32
     }
 
     /// The rectangle a note of `pitch` from `start` for `length` ticks takes, at least 3 points wide.
     fn note_rect(&self, start: i64, length: i64, pitch: i32) -> Rect {
         let y = self.y_of(pitch);
-        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + 3.0), y + ROW_H))
+        let min_w = if self.drum_map.is_drum() { self.row_h } else { 3.0 };
+        Rect::from_min_max(pos2(self.x_of(start), y), pos2(self.x_of(start.saturating_add(length)).max(self.x_of(start) + min_w), y + self.row_h))
     }
 
     /// The note under `pos`, and the end it trims when `pos` is in that end's zone ([`trim_zone`]).
@@ -227,24 +360,27 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let drum_map = app.midi.drum_map;
+    let key_w = if drum_map.is_drum() { DRUM_KEY_W } else { KEY_W };
+    let row_h = if drum_map.is_drum() { DRUM_ROW_H } else { ROW_H };
+    let roll = Rect::from_min_max(pos2(full.min.x + key_w, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     // Vertical range: centre on the notes the first time.
-    let rows = (roll.height() / ROW_H).floor() as i32;
+    let rows = (roll.height() / row_h).floor() as i32;
     if app.midi.clip != Some(cid) {
-        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
-        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
+        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(if drum_map.is_drum() { 57 } else { 72 });
+        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(if drum_map.is_drum() { 35 } else { 48 });
+        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * row_h;
         app.midi.switch_clip(cid);
     }
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
-    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
+    app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * row_h - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows, row_h, key_w, drum_map };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Notes.
@@ -295,10 +431,10 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
+/// The header toolbar: whole-clip MIDI operations and Drum Map selector.
 fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
-    // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
+    let bar =
+        Rect::from_min_max(pos2((header.max.x - 500.0).max(header.min.x + 120.0), header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
     tb.spacing_mut().item_spacing.x = 4.0;
     let mut op: Option<(&str, serde_json::Value)> = None;
@@ -314,33 +450,66 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
     }
+    egui::ComboBox::from_id_salt("midi-drum-map").width(105.0).selected_text(app.midi.drum_map.label()).show_ui(&mut tb, |ui| {
+        for m in [DrumMap::Piano, DrumMap::GmDrums, DrumMap::EzDrummer, DrumMap::Ggd, DrumMap::Ssd] {
+            if ui.selectable_label(app.midi.drum_map == m, m.label()).clicked() {
+                let was_drum = app.midi.drum_map.is_drum();
+                app.midi.drum_map = m;
+                if !was_drum && m.is_drum() {
+                    // Scroll directly to the metal drum kit zone (MIDI notes 35..59)
+                    app.midi.scroll = (127 - 58) as f32 * DRUM_ROW_H;
+                }
+            }
+        }
+    });
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
 }
 
-/// Background rows, piano keys and the grid.
+/// Background rows, piano keys (or named drum map rows) and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
-    let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
+    let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, row_h, key_w, drum_map, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
     for r in 0..=rows + 1 {
         let pitch = top - r;
         let y = g.y_of(pitch);
-        let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), ROW_H));
-        painter.rect_filled(row, 0.0, if is_black(pitch) { Color32::from_rgb(30, 30, 32) } else { Color32::from_rgb(40, 40, 42) });
-        let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(KEY_W - 2.0, ROW_H - 1.0));
-        painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
-        if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
-            painter.text(
-                pos2(key.max.x - 3.0, key.center().y),
-                Align2::RIGHT_CENTER,
-                soundcraft_midi::note_name(pitch as u8),
-                regular(8.0),
-                Color32::from_rgb(40, 40, 40),
-            );
-            painter.line_segment([pos2(roll.min.x, y + ROW_H), pos2(roll.max.x, y + ROW_H)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+        let row = Rect::from_min_size(pos2(roll.min.x, y), vec2(roll.width(), row_h));
+        if drum_map.is_drum() {
+            let named = drum_row_name(drum_map, pitch);
+            let bg = if named.is_some() {
+                if pitch % 2 == 0 { Color32::from_rgb(44, 44, 48) } else { Color32::from_rgb(38, 38, 42) }
+            } else {
+                Color32::from_rgb(26, 26, 28)
+            };
+            painter.rect_filled(row, 0.0, bg);
+            let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(key_w - 2.0, row_h - 1.0));
+            let key_bg = if named.is_some() { Color32::from_rgb(56, 58, 66) } else { Color32::from_rgb(28, 28, 32) };
+            painter.rect_filled(key, 1.0, key_bg);
+            if (0..=127).contains(&pitch) {
+                let label = match named {
+                    Some(n) => format!("{pitch} {n}"),
+                    None => format!("{pitch} {}", soundcraft_midi::note_name(pitch as u8)),
+                };
+                let color = if named.is_some() { Color32::from_rgb(235, 235, 240) } else { Color32::from_rgb(100, 100, 108) };
+                painter.text(pos2(key.min.x + 4.0, key.center().y), Align2::LEFT_CENTER, label, regular(9.5), color);
+            }
+        } else {
+            painter.rect_filled(row, 0.0, if is_black(pitch) { Color32::from_rgb(30, 30, 32) } else { Color32::from_rgb(40, 40, 42) });
+            let key = Rect::from_min_size(pos2(keys.min.x, y), vec2(key_w - 2.0, row_h - 1.0));
+            painter.rect_filled(key, 1.0, if is_black(pitch) { Color32::from_rgb(20, 20, 20) } else { Color32::from_rgb(225, 225, 225) });
+            if pitch.rem_euclid(12) == 0 && (0..=127).contains(&pitch) {
+                painter.text(
+                    pos2(key.max.x - 3.0, key.center().y),
+                    Align2::RIGHT_CENTER,
+                    soundcraft_midi::note_name(pitch as u8),
+                    regular(8.0),
+                    Color32::from_rgb(40, 40, 40),
+                );
+                painter.line_segment([pos2(roll.min.x, y + row_h), pos2(roll.max.x, y + row_h)], Stroke::new(1.0, Color32::from_rgb(64, 64, 68)));
+            }
         }
     }
     // Grid.
@@ -406,7 +575,15 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         } else {
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
-        painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        if g.drum_map.is_drum() {
+            let cy = r.center().y;
+            let cx = r.min.x + (g.row_h * 0.45);
+            let rad = (g.row_h * 0.42).max(4.0);
+            let diamond = vec![pos2(cx, cy - rad), pos2(cx + rad, cy), pos2(cx, cy + rad), pos2(cx - rad, cy)];
+            painter.add(Shape::convex_polygon(diamond, fill, Stroke::new(1.0, Color32::BLACK)));
+        } else {
+            painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+        }
     }
 }
 

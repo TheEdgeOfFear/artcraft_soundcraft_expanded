@@ -142,6 +142,14 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
             }
             if info.id == "eq_7band" || info.id == "eq_1band" {
                 eq_curve(ui, info.id, &ins);
+            } else if info.id == "neural_amp" {
+                crate::studio_tools::neural_amp_inline_strip(app, ui);
+            } else if info.id == "cab_ir" {
+                crate::studio_tools::cab_ir_inline_strip(app, ui);
+            } else if info.id == "tuner" {
+                crate::studio_tools::tuner_inline_strip(ui);
+            } else if info.id == "phase_align" {
+                crate::studio_tools::phase_align_inline_strip(ui);
             }
             egui::ScrollArea::vertical().show(ui, |ui| {
                 egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {

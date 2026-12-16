@@ -18,3 +18,9 @@ __pycache__/
 /.nightly-input
 /craft-i18n
 /craft-fonts
+
+# Local Windows / Google Drive / portable release artifacts
+desktop.ini
+/soundcraft.exe
+/github-deploy/
+/Link.txt

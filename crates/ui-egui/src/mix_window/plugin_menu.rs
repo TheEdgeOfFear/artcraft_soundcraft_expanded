@@ -14,6 +14,25 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
         if ui.button(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
         }
+        // Sidechain Key Bus selector (for MetalGate, VST3 compressors/gates, etc.)
+        let sc_key = format!("sidechain.{}.{slot}", id.0);
+        let cur_sc = app.engine.session().edit.values.get(&sc_key).map(|v| v.round() as u64);
+        let busses: Vec<(u64, String)> = app.engine.session().busses.iter().map(|b| (b.id.0, b.name.clone())).collect();
+        ui.menu_button(crate::localization::text("Sidechain Key"), |ui| {
+            let none_label = if cur_sc.is_none() { "None (Active)" } else { "None" };
+            if ui.button(none_label).clicked() {
+                run_pick(app, ui, "mix.insert_sidechain", json!({"track": id.0, "slot": slot, "bus": null}));
+            }
+            if !busses.is_empty() {
+                ui.separator();
+                for (bid, bname) in &busses {
+                    let lbl = if cur_sc == Some(*bid) { format!("{bname} (Active)") } else { bname.clone() };
+                    if ui.button(lbl).clicked() {
+                        run_pick(app, ui, "mix.insert_sidechain", json!({"track": id.0, "slot": slot, "bus": *bid}));
+                    }
+                }
+            }
+        });
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
@@ -37,6 +56,19 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
     if let Some(plugin) = hosted_menus(ui, false) {
         pick_insert(app, ui, id, slot, &plugin);
     }
+    ui.separator();
+    ui.menu_button(crate::localization::text("Instruments"), |ui| {
+        ui.menu_button(crate::localization::text("Built-in"), |ui| {
+            for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument) {
+                if ui.button(p.name).clicked() {
+                    pick_insert(app, ui, id, slot, p.id);
+                }
+            }
+        });
+        if let Some(plugin) = hosted_menus(ui, true) {
+            pick_insert(app, ui, id, slot, &plugin);
+        }
+    });
 }
 
 /// The instrument picker of an instrument track: a search field that takes typing at once, then
@@ -114,19 +146,20 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 /// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
 /// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
 /// button to scan each of the others. Returns the id picked.
-fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<String> {
+fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments_only: bool) -> Option<String> {
+    let matches_kind = |is_inst: bool| !instruments_only || is_inst;
     let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
-        soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
+        soundcraft_dsp::plugins().iter().copied().filter(|p| matches_kind(p.is_instrument) && search.matches(p.name)).collect();
     built_in.sort_by_cached_key(|p| p.name.to_lowercase());
     let (clap, vst3) = (soundcraft_clap_host::cached(), soundcraft_vst3_host::cached());
     let mut hosted: Vec<(MenuPlugin, &str)> = Vec::new();
-    for d in clap.iter().flatten().filter(|d| d.is_instrument == instruments) {
+    for d in clap.iter().flatten().filter(|d| matches_kind(d.is_instrument)) {
         hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "CLAP"));
     }
-    for d in vst3.iter().flatten().filter(|d| d.is_instrument == instruments) {
+    for d in vst3.iter().flatten().filter(|d| matches_kind(d.is_instrument)) {
         hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST3"));
     }
-    for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
+    for d in soundcraft_au_host::scan().into_iter().filter(|d| matches_kind(d.is_instrument)) {
         hosted.push((MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }, "AU"));
     }
     hosted.retain(|(p, _)| search.matches(&p.name) || search.matches(&p.vendor));

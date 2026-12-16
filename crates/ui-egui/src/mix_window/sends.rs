@@ -1,6 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::route_name;
-use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
+use super::slots::{COMPACT_SLOT, Mark, SlotDrag, active_slot_drag, begin_slot_drag, empty_slot, handle_slot_drop, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
     regular, text_toggle, vec2,
@@ -22,7 +22,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
     let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click_and_drag());
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
     // Each control's name starts with the text it shows: the letter, and the destination's name.
     // A short track's square shows neither.
@@ -41,6 +41,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
             let color = if s.mute { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
+            if route_resp.drag_started() {
+                begin_slot_drag(ui.ctx(), SlotDrag { is_send: true, from_track: id, from_slot: slot, label: name.clone() });
+            }
             let shown = app.ui.send_window == Some((id, slot));
             let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
             level_resp.widget_info(|| {
@@ -55,6 +58,14 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                 let mark_r = if compact { r } else { icon_r };
                 ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
+            if level_resp.drag_started() {
+                // Dragging from the bus name (left of the fader icon) reorders/moves/copies the send;
+                // dragging directly on the fader icon adjusts the send level.
+                let on_icon = ui.input(|i| i.pointer.press_origin()).is_some_and(|p| icon_r.contains(p));
+                if !compact && !on_icon {
+                    begin_slot_drag(ui.ctx(), SlotDrag { is_send: true, from_track: id, from_slot: slot, label: name.clone() });
+                }
+            }
             if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     let _ = app.run("mix.send_level", json!({"track": id.0, "slot": slot, "db": 0.0}));
@@ -62,7 +73,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
                     app.ui.send_window = (!shown).then_some((id, slot));
                 }
             }
-            if level_resp.dragged() {
+            if level_resp.dragged() && active_slot_drag(ui.ctx()).is_none() {
                 // Use this frame's pointer movement. `Response::drag_delta()` is cumulative, so
                 // applying it to the already-updated value made trackpad adjustment accelerate.
                 // Ctrl (Command on a Mac) gives fine control, as on a fader, and so does Shift.
@@ -74,7 +85,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
             }
             let fine_drag = if ui.ctx().os().is_mac() { "⌘-drag" } else { "Ctrl-drag" };
             let _ = level_resp.clone().on_hover_text(crate::localized_format!(
-                "Send {which} to {name}: {db} dB\nClick for the send fader · drag vertically to adjust · {fine_drag} or Shift-drag for fine control · Alt-click for 0 dB · right-click for options",
+                "Send {which} to {name}: {db} dB\nClick for send fader · drag name to move/reorder · Shift+drag across tracks · {fine_drag} to duplicate · drag right fader icon for level · Alt-click for 0 dB · right-click for options",
                 which = which,
                 name = name,
                 db = db_text(s.level_db),
@@ -84,6 +95,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    handle_slot_drop(app, ui, true, id, slot, r);
     let route_resp = if snd.is_some() && !compact {
         route_resp.on_hover_text(crate::localization::text("Click to change or remove the send"))
     } else {

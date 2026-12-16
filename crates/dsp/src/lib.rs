@@ -13,6 +13,7 @@
 //!
 //! Audio is planar `f32`: `io[channel][frame]`.
 
+pub mod binaural;
 pub mod biquad;
 pub mod meter;
 pub mod offline;
@@ -22,6 +23,7 @@ mod params;
 pub mod pitch_detect;
 pub mod plugins;
 pub mod spectrum;
+pub mod stems;
 mod util;
 
 pub use offline::FadeShape;
@@ -206,6 +208,8 @@ pub trait Plugin: Send {
     fn param(&self, id: &str) -> Option<f32>;
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
+    /// Supplies an optional external sidechain key buffer for the next `process` call (zero-copy).
+    fn set_sidechain(&mut self, _sc: Option<&[Vec<f32>]>, _frames: usize) {}
     /// Processing latency in samples (for delay compensation).
     fn latency(&self) -> usize {
         0
@@ -232,9 +236,21 @@ pub trait Plugin: Send {
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}
+    /// MPE / multi-channel note on (`channel` 0..=15). Defaults to [`Self::note_on`].
+    fn note_on_ch(&mut self, offset: usize, _channel: u8, note: u8, velocity: u8) {
+        self.note_on(offset, note, velocity);
+    }
+    /// MPE / multi-channel note off (`channel` 0..=15). Defaults to [`Self::note_off`].
+    fn note_off_ch(&mut self, offset: usize, _channel: u8, note: u8) {
+        self.note_off(offset, note);
+    }
     /// Instruments: any other MIDI 1.0 channel message (control change, pitch bend, pressure,
     /// program change) at a sample offset within the next block.
     fn midi(&mut self, _offset: usize, _msg: [u8; 3]) {}
+    /// MPE / multi-channel MIDI 1.0 channel message preserving the channel nibble in `msg[0]`.
+    fn midi_ch(&mut self, offset: usize, msg: [u8; 3]) {
+        self.midi(offset, msg);
+    }
     fn all_notes_off(&mut self) {}
     /// Sample-playing instruments (the Sampler): the recorded audio to play, `None` to clear it.
     /// `false` when the plugin does not play samples. Does not allocate; sounding voices stop.

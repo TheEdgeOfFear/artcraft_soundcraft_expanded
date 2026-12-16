@@ -155,6 +155,11 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             } else {
                 ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
             }
+            ui.separator();
+            let mut bin_on = app.engine.session().edit.flag("monitor.binaural");
+            if ui.checkbox(&mut bin_on, crate::localization::text("Binaural Headphone Monitoring (ITD/ILD + HRTF)")).changed() {
+                let _ = app.run("monitor.binaural", serde_json::json!({"enabled": bin_on}));
+            }
         });
     app.extra.show_renderer = open;
 }

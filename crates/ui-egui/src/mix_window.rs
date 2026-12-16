@@ -39,9 +39,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 /// Backends without multiple windows show it as a floating egui window instead.
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
-    let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
+    let builder = egui::ViewportBuilder::default()
+        .with_title(title)
+        .with_inner_size([1100.0, 720.0])
+        .with_min_inner_size([480.0, 320.0])
+        .with_resizable(true)
+        .with_minimize_button(true)
+        .with_maximize_button(true);
     ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
+        let want_theme = if crate::theme::is_light() { egui::SystemTheme::Light } else { egui::SystemTheme::Dark };
+        let theme_id = egui::Id::unique("soundcraft.mix.theme");
+        let last_theme = ui.ctx().data(|d| d.get_temp::<egui::SystemTheme>(theme_id));
+        if last_theme != Some(want_theme) {
+            ui.ctx().send_viewport_cmd(egui::ViewportCommand::SetTheme(want_theme));
+            ui.ctx().data_mut(|d| d.insert_temp(theme_id, want_theme));
+        }
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -269,6 +282,8 @@ fn short_label(text: &str) -> &str {
         "SENDS A-E" => "S A-E",
         "SENDS F-J" => "S F-J",
         "INSTRUMENT" => "INST",
+        "ANALOG SAT" => "SAT",
+        "DELAY COMP" => "DLY",
         _ => text,
     }
 }
@@ -363,10 +378,12 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     // their controls only appear on tracks with an input.
     y = preamp_section(app, ui, &cx, y);
     y = instrument_section(app, ui, &cx, y);
+    y = heat_section(app, ui, &cx, y);
     y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
     y = eq_section(ui, &cx, y);
     y = io_section(app, ui, &cx, y);
+    y = delay_comp_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
@@ -425,6 +442,47 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
             }
             None => {}
         }
+        y = sec.max.y + 4.0;
+    }
+    y
+}
+
+/// Analog saturation (console saturation) strip indicator and toggle.
+fn heat_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { x0, inner_w, narrow, .. } = *cx;
+    if cx.shows("heat") {
+        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
+        let t = Tokens::current();
+        inset(ui.painter(), sec, t.strip_section);
+        section_label(ui, sec, "ANALOG SAT", narrow);
+        let active = app.engine.session().edit.flag("options.analog_saturation");
+        let br = Rect::from_min_size(pos2(x0 + 4.0, sec.min.y + 15.0), vec2(inner_w - 8.0, 16.0));
+        let mut c = ui.new_child(egui::UiBuilder::new().max_rect(br));
+        let text = if active { crate::localization::text("Active") } else { crate::localization::text("Bypass") };
+        if c.add_sized(br.size(), egui::Button::new(egui::RichText::new(text).font(bold(9.0))).selected(active))
+            .on_hover_text(crate::localization::text("Toggle console analog saturation"))
+            .clicked()
+        {
+            let _ = app.run("options.activate_heat", json!({"value": !active}));
+        }
+        y = sec.max.y + 4.0;
+    }
+    y
+}
+
+/// Delay compensation indicator row (samples).
+fn delay_comp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+    let StripCtx { track, x0, inner_w, narrow, .. } = *cx;
+    if cx.shows("delay_comp") {
+        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
+        let t = Tokens::current();
+        inset(ui.painter(), sec, t.strip_section);
+        section_label(ui, sec, "DELAY COMP", narrow);
+        let enabled = app.engine.session().edit.delay_compensation;
+        let inserts = track.mixer.inserts.iter().flatten().filter(|i| !i.bypass).count();
+        let readout = if enabled { format!("{inserts} ins · 0 smp") } else { crate::localization::text("Off").to_string() };
+        let rr = Rect::from_min_size(pos2(x0 + 4.0, sec.min.y + 15.0), vec2(inner_w - 8.0, 16.0));
+        ui.painter().text(rr.center(), Align2::CENTER_CENTER, readout, regular(9.0), if enabled { t.meter_green } else { t.text_dim });
         y = sec.max.y + 4.0;
     }
     y

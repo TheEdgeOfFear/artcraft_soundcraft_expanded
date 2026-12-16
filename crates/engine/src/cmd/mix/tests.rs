@@ -550,3 +550,45 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+#[test]
+fn insert_and_send_move_and_copy_within_and_across_tracks() {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 2})).unwrap();
+    let (a, b) = (e.session().tracks[0].id, e.session().tracks[1].id);
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 0, "plugin": "gain"})).unwrap();
+    e.execute("mix.insert_param", &json!({"track": a.0, "slot": 0, "param": "gain", "value": -6.0})).unwrap();
+    e.execute("mix.insert", &json!({"track": a.0, "slot": 1, "plugin": "compressor"})).unwrap();
+
+    // Reorder within same track (swap 0 <-> 1)
+    e.execute("mix.insert_move", &json!({"track": a.0, "from": 0, "to": 1})).unwrap();
+    assert_eq!(e.session().track(a).unwrap().mixer.inserts[0].as_ref().unwrap().plugin, "compressor");
+    assert_eq!(e.session().track(a).unwrap().mixer.inserts[1].as_ref().unwrap().plugin, "gain");
+
+    // Duplicate across tracks (copy: true) keeps params and leaves source intact
+    e.execute("mix.insert_move", &json!({"track": a.0, "from": 1, "to_track": b.0, "to": 2, "copy": true})).unwrap();
+    assert_eq!(e.session().track(a).unwrap().mixer.inserts[1].as_ref().unwrap().plugin, "gain");
+    let copied = e.session().track(b).unwrap().mixer.inserts[2].as_ref().unwrap();
+    assert_eq!(copied.plugin, "gain");
+    assert_eq!(copied.params["gain"], -6.0);
+
+    // Move across tracks clears source when target slot is empty
+    e.execute("mix.insert_move", &json!({"track": a.0, "from": 0, "to_track": b.0, "to": 0, "copy": false})).unwrap();
+    assert!(e.session().track(a).unwrap().mixer.inserts[0].is_none());
+    assert_eq!(e.session().track(b).unwrap().mixer.inserts[0].as_ref().unwrap().plugin, "compressor");
+
+    // Sends: same-track swap, cross-track duplicate, cross-track move
+    e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+    e.execute("mix.send", &json!({"track": a.0, "slot": 0, "bus": "Verb", "level_db": -9.0, "pre_fader": true})).unwrap();
+    e.execute("mix.send_move", &json!({"track": a.0, "from": 0, "to": 2})).unwrap();
+    assert!(e.session().track(a).unwrap().mixer.sends[0].is_none());
+    assert_eq!(e.session().track(a).unwrap().mixer.sends[2].as_ref().unwrap().level_db, -9.0);
+
+    e.execute("mix.send_move", &json!({"track": a.0, "from": 2, "to_track": b.0, "to": 1, "copy": true})).unwrap();
+    assert!(e.session().track(a).unwrap().mixer.sends[2].is_some());
+    assert_eq!(e.session().track(b).unwrap().mixer.sends[1].as_ref().unwrap().pre_fader, true);
+
+    e.execute("mix.send_move", &json!({"track": a.0, "from": 2, "to_track": b.0, "to": 0, "copy": false})).unwrap();
+    assert!(e.session().track(a).unwrap().mixer.sends[2].is_none());
+    assert_eq!(e.session().track(b).unwrap().mixer.sends[0].as_ref().unwrap().level_db, -9.0);
+}

@@ -116,6 +116,10 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{filter?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
         cmd!(noundo "setup.midi_input_devices", "MIDI Input Devices...", ["Setup", "MIDI"], None, "{enable?: [names], disable?: [names]}", always, midi_inputs),
+        cmd!(noundo "setup.machine_track_arming", "Machine Track Arming Profiles...", ["Setup"], None, "{profile?: string, tracks?: [ids]} — machine track arming profile", always, machine_track_arming),
+        option!("options.activate_heat", "Activate Analog Saturation", "options.analog_saturation"),
+        cmd!(noundo "track.ara_analyze", "Audio Analysis", ["Track", "ARA Plugins"], None, "{tracks?} — analyze audio transients and levels for selected tracks", always, |e, p| ara_analyze(e, p, true)),
+        cmd!(noundo "clip.ara_analyze", "Audio Analysis", ["Clip", "ARA Plugins"], None, "{clips?} — analyze audio transients and levels for selected clips", always, |e, p| ara_analyze(e, p, false)),
         cmd!(noundo "setup.transcription_settings", "Transcription Settings...", ["Setup"], None, "{enabled?: bool, language?: 'en'}", always, |e, p| {
             let s = e.session_mut();
             if let Some(v) = p.get("enabled").and_then(Value::as_bool) {
@@ -479,6 +483,71 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
     let enabled: Vec<&str> = s.edit.flags.iter().filter_map(|f| f.strip_prefix("midi.input.")).collect();
     // Only the session's list: the devices are switched by the app, which says so (#1753).
     Ok(json!({"enabled": enabled, "applied": false}))
+}
+
+fn machine_track_arming(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "setup.machine_track_arming";
+    if let Some(profile) = str_param(p, "profile") {
+        set_text(&mut e.session_mut().edit, "machine.arming.profile", Some(profile));
+    }
+    if p.get("tracks").is_some() || p.get("track").is_some() {
+        let chosen = tracks_param(e, id, p)?;
+        let s = e.session_mut();
+        for t in &mut s.tracks {
+            if t.kind != TrackKind::Master && t.kind != TrackKind::Video {
+                t.mixer.record_arm = chosen.contains(&t.id);
+            }
+        }
+    }
+    let s = e.session();
+    let armed: Vec<u64> = s.tracks.iter().filter(|t| t.mixer.record_arm).map(|t| t.id.0).collect();
+    let profile = text(&s.edit, "machine.arming.profile").unwrap_or_else(|| "Default".into());
+    Ok(json!({"profile": profile, "armed": armed}))
+}
+
+fn ara_analyze(e: &mut Engine, p: &Value, by_track: bool) -> Result<Value> {
+    let id = if by_track { "track.ara_analyze" } else { "clip.ara_analyze" };
+    let clip_ids = if by_track {
+        let tracks = if p.get("tracks").is_some() || p.get("track").is_some() { tracks_param(e, id, p)? } else { e.target_tracks() };
+        e.session()
+            .tracks
+            .iter()
+            .filter(|t| tracks.contains(&t.id))
+            .flat_map(|t| t.clips().iter().map(|c| c.id))
+            .collect()
+    } else {
+        super::clip_ids_param(e, p)
+    };
+    let s = e.session();
+    let mut analyzed = 0usize;
+    let mut peak = 0.0f32;
+    let mut transients = 0usize;
+    for cid in &clip_ids {
+        if let Some((_, clip)) = s.find_clip(*cid)
+            && let Some(sid) = clip.source()
+            && let Some(buf) = s.pool.get(sid)
+        {
+            analyzed += 1;
+            let mut prev = 0.0f32;
+            for ch in &buf.buffer.channels {
+                for (i, &sample) in ch.iter().enumerate() {
+                    let abs = sample.abs();
+                    if abs > peak {
+                        peak = abs;
+                    }
+                    if i % 512 == 0 {
+                        if abs > 0.15 && prev <= 0.15 {
+                            transients += 1;
+                        }
+                        prev = abs;
+                    }
+                }
+            }
+        }
+    }
+    e.session_mut().edit.set_flag("ara.analyzed", true);
+    let peak_db = if peak > 1e-6 { 20.0 * peak.log10() } else { -144.0 };
+    Ok(json!({"analyzed_clips": analyzed, "peak_db": peak_db, "transients": transients}))
 }
 
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {

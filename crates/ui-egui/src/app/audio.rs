@@ -5,7 +5,11 @@ impl SoundApp {
     pub(crate) fn meters_live(&self) -> bool {
         self.engine.transport.playing
             || (self.recorder.is_some() && self.engine.session().tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
-            || (self.midi_connected() && self.engine.session().tracks.iter().any(|t| t.kind.is_midi() && soundcraft_mix::midi_thru(t)))
+            || (self.midi_connected()
+                && self.engine.session().tracks.iter().any(|t| {
+                    (t.kind.is_midi() || matches!(t.kind, soundcraft_model::TrackKind::Aux | soundcraft_model::TrackKind::Folder))
+                        && soundcraft_mix::midi_thru(t)
+                }))
     }
 
     /// Reopens the audio devices with `cfg` (Setup › Playback Engine › Apply), keeping the
@@ -17,6 +21,7 @@ impl SoundApp {
             return Err(crate::localization::text("stop recording before changing the audio device").into());
         }
         self.ui.audio = cfg;
+        self.sync_midi_out_port();
         let at = self.position();
         if let Some(p) = &self.player {
             p.stop();
@@ -39,7 +44,9 @@ impl SoundApp {
         if self.recorder.is_some() || self.recorder_failed || self.player.is_none() {
             return;
         }
-        match soundcraft_playback::record::Recorder::open_with(&self.ui.audio) {
+        let shared_device = self.player.as_ref().and_then(Player::output_device);
+        let fallback_rate = self.player.as_ref().filter(|p| !p.silent).map(|p| p.device_rate);
+        match soundcraft_playback::record::Recorder::open_with_device(&self.ui.audio, shared_device, fallback_rate) {
             Ok(r) => {
                 if let Some(p) = &self.player {
                     p.set_input(std::sync::Arc::clone(&r.monitor));

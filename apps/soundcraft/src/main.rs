@@ -384,6 +384,9 @@ fn main() -> eframe::Result {
 
     let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     let prefs = load_prefs(&env).unwrap_or_default();
+    if !prefs.vst3_paths.is_empty() {
+        soundcraft_vst3_host::set_extra_search_dirs(prefs.vst3_paths.iter().map(std::path::PathBuf::from).collect());
+    }
     #[cfg(any(unix, windows))]
     {
         engine.media_catalog = prefs.media_catalog.clone();

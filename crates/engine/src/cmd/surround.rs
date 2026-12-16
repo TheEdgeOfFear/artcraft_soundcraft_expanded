@@ -34,6 +34,21 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             main_format
         ),
+        cmd!(
+            "monitor.binaural",
+            "Binaural Headphone Monitoring",
+            ["Options"],
+            None,
+            "{enabled?: bool} — toggles binaural headphone fold-down on the main output",
+            always,
+            |e, p| {
+                let want = p.get("enabled").and_then(Value::as_bool);
+                let s = e.session_mut();
+                let on = want.unwrap_or(!s.edit.flag("monitor.binaural"));
+                s.edit.set_flag("monitor.binaural", on);
+                Ok(json!({"enabled": on}))
+            }
+        ),
     ]
 }
 

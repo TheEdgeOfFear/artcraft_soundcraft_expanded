@@ -64,6 +64,17 @@ pub enum Dialog {
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
     ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
     SaveChanges { then: (String, Value) },
+    SetupDiskAllocation { path: String },
+    SetupPeripherals { sync_mode: String, machine_control: bool },
+    SetupMachineArming { profile: String, tracks: Vec<(u64, String, bool)> },
+    SetupOffset { cmd: String, title: String, frames: i32 },
+    SetupTextSetting { cmd: String, title: String, label: String, key: String, value: String },
+    SetupTranscription { enabled: bool, language: String },
+    SetupMidiStudio { devices: Vec<String>, new_device: String },
+    SetupMidiBeatClock { enabled: bool, destination: String, offset: f64 },
+    SetupMidiInputFilter { filtered: [bool; 8] },
+    SetupClickCountoff { volume_db: f32, accent_note: u8, normal_note: u8, accent_vel: u8, normal_vel: u8, countoff: bool, countoff_bars: u8, only_during_record: bool },
+    EventIdentifyBeat { start_bar: u32, end_bar: u32 },
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -124,6 +135,17 @@ impl Dialogs {
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
+            Dialog::SetupDiskAllocation { .. } => "disk_allocation",
+            Dialog::SetupPeripherals { .. } => "peripherals",
+            Dialog::SetupMachineArming { .. } => "machine_arming",
+            Dialog::SetupOffset { .. } => "setup_offset",
+            Dialog::SetupTextSetting { .. } => "setup_text",
+            Dialog::SetupTranscription { .. } => "transcription_settings",
+            Dialog::SetupMidiStudio { .. } => "midi_studio",
+            Dialog::SetupMidiBeatClock { .. } => "midi_beat_clock",
+            Dialog::SetupMidiInputFilter { .. } => "midi_input_filter",
+            Dialog::SetupClickCountoff { .. } => "click_countoff",
+            Dialog::EventIdentifyBeat { .. } => "identify_beat",
         })
     }
 
@@ -231,7 +253,12 @@ impl Dialogs {
         true
     }
 
-    /// Open the dialog for a command; false when the command has no dialog.
+    fn edit_text(edit: &soundcraft_model::EditState, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    edit.flags.iter().find_map(|f| f.strip_prefix(&prefix)).map(str::to_string)
+}
+
+/// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
         // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
@@ -303,6 +330,116 @@ impl Dialogs {
                 Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.disk_allocation" => {
+                let s = e.session();
+                let path = Self::edit_text(&s.edit, "disk.root").unwrap_or_else(|| "Audio Files".into());
+                Dialog::SetupDiskAllocation { path }
+            }
+            "setup.peripherals" => {
+                let s = e.session();
+                let sync_mode = Self::edit_text(&s.edit, "peripherals.sync_mode").unwrap_or_else(|| "Internal".into());
+                let machine_control = s.edit.flag("peripherals.machine_control");
+                Dialog::SetupPeripherals { sync_mode, machine_control }
+            }
+            "setup.machine_track_arming" => {
+                let s = e.session();
+                let profile = Self::edit_text(&s.edit, "machine.arming.profile").unwrap_or_else(|| "Default".into());
+                let tracks = s
+                    .tracks
+                    .iter()
+                    .filter(|t| !matches!(t.kind, soundcraft_model::TrackKind::Master | soundcraft_model::TrackKind::Video))
+                    .map(|t| (t.id.0, t.name.clone(), t.mixer.record_arm))
+                    .collect();
+                Dialog::SetupMachineArming { profile, tracks }
+            }
+            "setup.video_sync_offset" => {
+                let s = e.session();
+                let per_frame = s.frame_rate.samples_per_frame(s.sample_rate).max(1.0);
+                let frames = (s.edit.value("video.sync_offset", 0.0) / per_frame).round() as i32;
+                Dialog::SetupOffset { cmd: id.into(), title: "Video Sync Offset".into(), frames }
+            }
+            "setup.external_timecode_offset" => {
+                let s = e.session();
+                let per_frame = s.frame_rate.samples_per_frame(s.sample_rate).max(1.0);
+                let frames = (s.edit.value("sync.external_offset", 0.0) / per_frame).round() as i32;
+                Dialog::SetupOffset { cmd: id.into(), title: "External Timecode Offset".into(), frames }
+            }
+            "setup.current_timecode" => {
+                let s = e.session();
+                let at = s.edit.selection.start.max(0);
+                let tc = soundcraft_time::Timecode::from_samples(s.timecode_start + at, s.frame_rate, s.sample_rate);
+                Dialog::SetupTextSetting {
+                    cmd: id.into(),
+                    title: "Current Timecode Position".into(),
+                    label: "Timecode (HH:MM:SS:FF)".into(),
+                    key: "timecode".into(),
+                    value: format!("{:02}:{:02}:{:02}:{:02}", tc.hours, tc.minutes, tc.seconds, tc.frames),
+                }
+            }
+            "setup.current_feet_frames" => {
+                let s = e.session();
+                let at = s.edit.selection.start.max(0);
+                let start = s.edit.value(soundcraft_model::FEET_FRAMES_START, 0.0).round() as i64;
+                let total = (start + s.frame_rate.frames_at(at, s.sample_rate)).max(0);
+                Dialog::SetupTextSetting {
+                    cmd: id.into(),
+                    title: "Current Feet+Frames Position".into(),
+                    label: "Feet+Frames (F+FF)".into(),
+                    key: "feet_frames".into(),
+                    value: format!("{}+{:02}", total / 16, total % 16),
+                }
+            }
+            "setup.transcription_settings" => {
+                let s = e.session();
+                let enabled = s.edit.flag("transcription.enabled");
+                let language = Self::edit_text(&s.edit, "transcription.language").unwrap_or_else(|| "en".into());
+                Dialog::SetupTranscription { enabled, language }
+            }
+            "setup.midi_studio" => {
+                let s = e.session();
+                let devices = Self::edit_text(&s.edit, "midi.studio.devices")
+                    .map(|t| t.split('|').filter(|x| !x.is_empty()).map(str::to_string).collect())
+                    .unwrap_or_default();
+                Dialog::SetupMidiStudio { devices, new_device: String::new() }
+            }
+            "setup.midi_beat_clock" => {
+                let s = e.session();
+                let enabled = s.edit.flag("midi.beat_clock");
+                let destination = Self::edit_text(&s.edit, "midi.beat_clock.destination").unwrap_or_default();
+                let offset = s.edit.value("midi.beat_clock.offset", 0.0);
+                Dialog::SetupMidiBeatClock { enabled, destination, offset }
+            }
+            "setup.midi_input_filter" => {
+                let s = e.session();
+                let kinds = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
+                let mut filtered = [false; 8];
+                for (slot, k) in filtered.iter_mut().zip(kinds) {
+                    *slot = s.edit.flag(&format!("midi.filter.{k}"));
+                }
+                Dialog::SetupMidiInputFilter { filtered }
+            }
+            "setup.click_countoff" => {
+                let s = e.session();
+                Dialog::SetupClickCountoff {
+                    volume_db: s.edit.value("click.volume_db", -6.0) as f32,
+                    accent_note: s.edit.value("click.accent_note", 84.0).clamp(0.0, 127.0) as u8,
+                    normal_note: s.edit.value("click.normal_note", 72.0).clamp(0.0, 127.0) as u8,
+                    accent_vel: s.edit.value("click.accent_velocity", 127.0).clamp(1.0, 127.0) as u8,
+                    normal_vel: s.edit.value("click.normal_velocity", 100.0).clamp(1.0, 127.0) as u8,
+                    countoff: s.edit.countoff,
+                    countoff_bars: s.edit.countoff_bars.clamp(1, 16) as u8,
+                    only_during_record: s.edit.flag("click.only_during_record"),
+                }
+            }
+            "event.add_key_change" => Dialog::SetupTextSetting {
+                cmd: id.into(),
+                title: "Add Key Change".into(),
+                label: "Key Signature (e.g. C major, A minor)".into(),
+                key: "key".into(),
+                value: "C major".into(),
+            },
+            "event.identify_beat" => Dialog::EventIdentifyBeat { start_bar: 1, end_bar: 2 },
+            "event.renumber_bars" => Dialog::Number { cmd: id.into(), title: "Renumber Bars".into(), key: "start_bar".into(), value: 1.0, suffix: "bar".into() },
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
@@ -622,6 +759,16 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
+        Dialog::SetupDiskAllocation { .. } => "Disk Allocation",
+        Dialog::SetupPeripherals { .. } => "Peripherals",
+        Dialog::SetupMachineArming { .. } => "Machine Track Arming Profiles",
+        Dialog::SetupOffset { title, .. } | Dialog::SetupTextSetting { title, .. } => title.as_str(),
+        Dialog::SetupTranscription { .. } => "Transcription Settings",
+        Dialog::SetupMidiStudio { .. } => "MIDI Studio Setup",
+        Dialog::SetupMidiBeatClock { .. } => "MIDI Beat Clock",
+        Dialog::SetupMidiInputFilter { .. } => "MIDI Input Filter",
+        Dialog::SetupClickCountoff { .. } => "Click/Countoff Options",
+        Dialog::EventIdentifyBeat { .. } => "Identify Beat",
     }
     .to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
@@ -904,6 +1051,221 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                                 save_first = Some(then.clone());
                             }
                         });
+                    }
+                }
+                Dialog::SetupDiskAllocation { path } => {
+                    ui.label(crate::localization::text("Audio record folder for this session:"));
+                    ui.horizontal(|ui| {
+                        crate::widgets::named_text_field(ui.text_edit_singleline(path), crate::localization::text("Disk allocation folder"));
+                        if let Some(pick) = &app.services.pick_folder
+                            && ui.button(crate::localization::text("Browse…")).clicked()
+                            && let Some(dir) = pick(std::path::Path::new(path.as_str()))
+                        {
+                            *path = dir.to_string_lossy().into_owned();
+                        }
+                    });
+                    if buttons(ui, "OK", enter) {
+                        action = Some(("setup.disk_allocation".into(), json!({"path": path})));
+                    }
+                }
+                Dialog::SetupPeripherals { sync_mode, machine_control } => {
+                    ui.set_min_width(360.0);
+                    egui::ComboBox::from_label(crate::localization::text("Synchronization Mode"))
+                        .selected_text(crate::localization::text(sync_mode.as_str()))
+                        .show_ui(ui, |ui| {
+                            for m in ["Internal", "MIDI Timecode (MTC)", "MMC", "Word Clock"] {
+                                ui.selectable_value(sync_mode, m.to_string(), crate::localization::text(m));
+                            }
+                        });
+                    crate::widgets::checkbox(ui, machine_control, crate::localization::text("Enable Machine Control (MMC)"));
+                    ui.separator();
+                    ui.strong(crate::localization::text("Control Surface (Behringer X-Touch One / MCU)"));
+                    crate::control_surface::preferences(app, ui);
+                    if buttons(ui, "OK", enter) {
+                        action = Some((
+                            "setup.peripherals".into(),
+                            json!({"settings": {"sync_mode": sync_mode, "machine_control": *machine_control}}),
+                        ));
+                    }
+                }
+                Dialog::SetupMachineArming { profile, tracks } => {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Profile"));
+                        crate::widgets::named_text_field(ui.text_edit_singleline(profile), crate::localization::text("Arming profile"));
+                    });
+                    ui.label(crate::localization::text("Record-armed tracks:"));
+                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                        for (_, n, on) in tracks.iter_mut() {
+                            crate::widgets::checkbox(ui, on, n.as_str());
+                        }
+                    });
+                    if buttons(ui, "OK", enter) {
+                        let armed: Vec<u64> = tracks.iter().filter(|t| t.2).map(|t| t.0).collect();
+                        action = Some(("setup.machine_track_arming".into(), json!({"profile": profile, "tracks": armed})));
+                    }
+                }
+                Dialog::SetupOffset { cmd, frames, .. } => {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Offset (frames)"));
+                        ui.add(egui::DragValue::new(frames).range(-10_000..=10_000).suffix(" frames"));
+                    });
+                    if buttons(ui, "OK", enter) {
+                        action = Some((cmd.clone(), json!({"frames": *frames})));
+                    }
+                }
+                Dialog::SetupTextSetting { cmd, label, key, value, .. } => {
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text(label));
+                        crate::widgets::named_text_field(ui.text_edit_singleline(value), crate::localization::text(label));
+                    });
+                    if buttons(ui, "OK", enter) {
+                        action = Some((cmd.clone(), json!({ key.as_str(): value })));
+                    }
+                }
+                Dialog::SetupTranscription { enabled, language } => {
+                    crate::widgets::checkbox(ui, enabled, crate::localization::text("Enable Automatic Speech Transcription"));
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Language Code"));
+                        crate::widgets::named_text_field(ui.text_edit_singleline(language), crate::localization::text("Transcription language"));
+                    });
+                    if buttons(ui, "OK", enter) {
+                        action = Some(("setup.transcription_settings".into(), json!({"enabled": *enabled, "language": language})));
+                    }
+                }
+                Dialog::SetupMidiStudio { devices, new_device } => {
+                    ui.set_min_width(340.0);
+                    ui.label(crate::localization::text("Configured Studio MIDI Devices:"));
+                    let mut remove_idx = None;
+                    egui::ScrollArea::vertical().max_height(140.0).show(ui, |ui| {
+                        for (i, dev) in devices.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.label(dev.as_str());
+                                if ui.small_button(crate::localization::text("Remove")).clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                        if devices.is_empty() {
+                            ui.weak(crate::localization::text("No studio devices added yet."));
+                        }
+                    });
+                    if let Some(i) = remove_idx {
+                        devices.remove(i);
+                    }
+                    ui.horizontal(|ui| {
+                        crate::widgets::named_text_field(ui.text_edit_singleline(new_device), crate::localization::text("Device name"));
+                        if ui.button(crate::localization::text("Add")).clicked() && !new_device.trim().is_empty() {
+                            devices.push(new_device.trim().to_string());
+                            new_device.clear();
+                        }
+                    });
+                    if buttons(ui, "OK", enter) {
+                        action = Some(("setup.midi_studio".into(), json!({"devices": devices})));
+                    }
+                }
+                Dialog::SetupMidiBeatClock { enabled, destination, offset } => {
+                    crate::widgets::checkbox(ui, enabled, crate::localization::text("Enable MIDI Beat Clock"));
+                    let cur = if destination.is_empty() { "None" } else { destination.as_str() };
+                    egui::ComboBox::from_label(crate::localization::text("Destination")).selected_text(cur).show_ui(ui, |ui| {
+                        if ui.selectable_label(destination.is_empty(), "None").clicked() {
+                            destination.clear();
+                        }
+                        for port in soundcraft_playback::midi_out::MidiOutHub::list_ports() {
+                            if ui.selectable_label(destination == &port, &port).clicked() {
+                                *destination = port;
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label(crate::localization::text("Offset (samples)"));
+                        ui.add(egui::DragValue::new(offset).range(-100_000.0..=100_000.0).speed(10.0));
+                    });
+                    if buttons(ui, "OK", enter) {
+                        app.ui.audio.midi_clock_out = *enabled;
+                        app.ui.audio.midi_out_port = (!destination.is_empty()).then(|| destination.clone());
+                        app.sync_midi_out_port();
+                        action = Some((
+                            "setup.midi_beat_clock".into(),
+                            json!({"enabled": *enabled, "destination": destination, "offset": *offset}),
+                        ));
+                    }
+                }
+                Dialog::SetupMidiInputFilter { filtered } => {
+                    const LABELS: [&str; 8] = [
+                        "Note On / Off",
+                        "Pitch Bend",
+                        "Mono Aftertouch (Channel Pressure)",
+                        "Poly Aftertouch",
+                        "Program Change",
+                        "Control Change (CC)",
+                        "System Exclusive (SysEx)",
+                        "MIDI Real-Time",
+                    ];
+                    ui.label(crate::localization::text("Filter (ignore) during MIDI recording:"));
+                    for (flag, label) in filtered.iter_mut().zip(LABELS) {
+                        crate::widgets::checkbox(ui, flag, crate::localization::text(label));
+                    }
+                    if buttons(ui, "OK", enter) {
+                        const KINDS: [&str; 8] = ["notes", "pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "cc", "sysex", "realtime"];
+                        let filter: Vec<&str> = KINDS.iter().zip(filtered.iter()).filter(|(_, f)| **f).map(|(k, _)| *k).collect();
+                        let allow: Vec<&str> = KINDS.iter().zip(filtered.iter()).filter(|(_, f)| !**f).map(|(k, _)| *k).collect();
+                        action = Some(("setup.midi_input_filter".into(), json!({"filter": filter, "allow": allow})));
+                    }
+                }
+                Dialog::SetupClickCountoff { volume_db, accent_note, normal_note, accent_vel, normal_vel, countoff, countoff_bars, only_during_record } => {
+                    egui::Grid::new("click_countoff_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                        ui.label(crate::localization::text("Click Volume (dB)"));
+                        ui.add(egui::DragValue::new(volume_db).range(-60.0..=12.0).speed(0.5).suffix(" dB"));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Accent MIDI Note"));
+                        ui.add(egui::DragValue::new(accent_note).range(0..=127));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Normal MIDI Note"));
+                        ui.add(egui::DragValue::new(normal_note).range(0..=127));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Accent Velocity"));
+                        ui.add(egui::DragValue::new(accent_vel).range(1..=127));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Normal Velocity"));
+                        ui.add(egui::DragValue::new(normal_vel).range(1..=127));
+                        ui.end_row();
+                        ui.label(crate::localization::text("Countoff Bars"));
+                        ui.add(egui::DragValue::new(countoff_bars).range(1..=16));
+                        ui.end_row();
+                    });
+                    crate::widgets::checkbox(ui, countoff, crate::localization::text("Enable Countoff"));
+                    crate::widgets::checkbox(ui, only_during_record, crate::localization::text("Click Only During Record"));
+                    if buttons(ui, "OK", enter) {
+                        action = Some((
+                            "setup.click_countoff".into(),
+                            json!({
+                                "volume_db": *volume_db,
+                                "accent_note": *accent_note,
+                                "normal_note": *normal_note,
+                                "accent_velocity": *accent_vel,
+                                "normal_velocity": *normal_vel,
+                                "countoff": *countoff,
+                                "countoff_bars": *countoff_bars,
+                                "only_during_record": *only_during_record,
+                            }),
+                        ));
+                    }
+                }
+                Dialog::EventIdentifyBeat { start_bar, end_bar } => {
+                    egui::Grid::new("identify_beat_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
+                        ui.label(crate::localization::text("Start Bar"));
+                        ui.add(egui::DragValue::new(start_bar).range(1..=9999));
+                        ui.end_row();
+                        ui.label(crate::localization::text("End Bar"));
+                        ui.add(egui::DragValue::new(end_bar).range(1..=9999));
+                        ui.end_row();
+                    });
+                    if buttons(ui, "OK", enter) {
+                        let s = app.engine.session();
+                        let sel = s.edit.selection;
+                        let bars = end_bar.saturating_sub(*start_bar).max(1);
+                        let end = if sel.end > sel.start { sel.end } else { sel.start + s.sample_rate.hz() as i64 * 2 };
+                        action = Some(("event.identify_beat".into(), json!({"start": sel.start, "end": end, "bars": bars})));
                     }
                 }
             }

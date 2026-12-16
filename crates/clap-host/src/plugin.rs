@@ -403,12 +403,42 @@ impl Plugin for ClapPlugin {
         }
     }
 
+    fn note_on_ch(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        if note > 127 {
+            return;
+        }
+        let ch = channel & 0x0F;
+        if self.midi_in && ch != 0 {
+            self.push(Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: [0x90 | ch, note, velocity.min(127)] });
+            if let Some(h) = self.held.get_mut(note as usize) {
+                *h = true;
+            }
+        } else {
+            self.note_on(offset, note, velocity);
+        }
+    }
+
     fn note_off(&mut self, offset: usize, note: u8) {
         if note > 127 {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         queue_release(&mut self.queue, &mut self.held, self.notes, time, note);
+    }
+
+    fn note_off_ch(&mut self, offset: usize, channel: u8, note: u8) {
+        if note > 127 {
+            return;
+        }
+        let ch = channel & 0x0F;
+        if self.midi_in && ch != 0 {
+            self.push(Event::Midi { time: u32::try_from(offset).unwrap_or(u32::MAX), data: [0x80 | ch, note, 0] });
+            if let Some(h) = self.held.get_mut(note as usize) {
+                *h = false;
+            }
+        } else {
+            self.note_off(offset, note);
+        }
     }
 
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {

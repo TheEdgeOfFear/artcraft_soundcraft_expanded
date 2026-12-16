@@ -43,14 +43,19 @@ pub struct Vst3Plugin {
     unsynced: Arc<[AtomicU64]>,
     /// Pending notes, kept sorted by time. Never grows past `EVENT_CAP`.
     notes: Vec<NoteEvent>,
-    /// The parameter each MIDI controller drives (see `Instance::midi_mapping`).
-    midi_map: Vec<Option<u32>>,
+    /// The parameter each MIDI controller drives per MIDI channel (see `Instance::midi_mapping`).
+    midi_map: [Vec<Option<u32>>; 16],
+    /// The `kIsProgramChange` parameter `(id, step_count)`, if exposed by the plugin.
+    program_change: Option<(u32, i32)>,
     /// Controller points for the next block: (time, param id, normalized value). Bounded.
     controls: Vec<(u32, u32, f64)>,
     inputs: BusBuffers,
     outputs: BusBuffers,
     has_input: bool,
+    has_sidechain: bool,
     has_output: bool,
+    sc_buf: Vec<Vec<f32>>,
+    sc_frames: usize,
     event_input: bool,
     held: [bool; 128],
     channels: usize,
@@ -91,12 +96,16 @@ impl Vst3Plugin {
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             notes: Vec::with_capacity(EVENT_CAP),
-            midi_map: Vec::new(),
+            midi_map: std::array::from_fn(|_| Vec::new()),
+            program_change: None,
             controls: Vec::with_capacity(EVENT_CAP),
             inputs: BusBuffers::new(&[], 0),
             outputs: BusBuffers::new(&[], 0),
             has_input: false,
+            has_sidechain: false,
             has_output: false,
+            sc_buf: Vec::new(),
+            sc_frames: 0,
             event_input: false,
             held: [false; 128],
             channels: 2,
@@ -274,12 +283,17 @@ impl Plugin for Vst3Plugin {
                 self.inputs = BusBuffers::new(&layout.inputs, mb);
                 self.outputs = BusBuffers::new(&layout.outputs, mb);
                 self.has_input = layout.inputs.first().is_some_and(|&c| c > 0);
+                let sc_ch = layout.inputs.get(1).copied().unwrap_or(0) as usize;
+                self.has_sidechain = sc_ch > 0;
+                self.sc_buf = vec![vec![0.0; mb]; sc_ch.min(MAX_CHANNELS)];
+                self.sc_frames = 0;
                 self.has_output = layout.outputs.first().is_some_and(|&c| c > 0);
                 self.event_input = layout.event_input;
                 self.max_block = mb;
                 self.latency = self.inst.latency() as usize;
                 self.tail = self.inst.tail() as usize;
                 self.midi_map = self.inst.midi_mapping();
+                self.program_change = self.inst.program_change_param();
             }
             Err(e) => {
                 log::warn!("{}: {e}", self.info.id);
@@ -327,6 +341,29 @@ impl Plugin for Vst3Plugin {
         self.values.get(i).copied()
     }
 
+    fn set_sidechain(&mut self, sc: Option<&[Vec<f32>]>, frames: usize) {
+        if !self.has_sidechain {
+            self.sc_frames = 0;
+            return;
+        }
+        match sc {
+            Some(bufs) if !bufs.is_empty() => {
+                let n = frames.min(self.max_block);
+                let src_chs = bufs.len();
+                for (c, dst) in self.sc_buf.iter_mut().enumerate() {
+                    let src = bufs.get(c.min(src_chs - 1));
+                    if let (Some(src), Some(dst_slice)) = (src.and_then(|v| v.get(..n)), dst.get_mut(..n)) {
+                        dst_slice.copy_from_slice(src);
+                    }
+                }
+                self.sc_frames = n;
+            }
+            _ => {
+                self.sc_frames = 0;
+            }
+        }
+    }
+
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         if !self.inst.is_active() || self.max_block == 0 {
             return;
@@ -356,6 +393,15 @@ impl Plugin for Vst3Plugin {
             if self.has_input {
                 feed_input(&mut self.inputs, 0, io, ch, (start, n));
             }
+            // Feed auxiliary sidechain input bus 1 when active.
+            if self.has_sidechain {
+                if self.sc_frames >= start + n && !self.sc_buf.is_empty() {
+                    let sc_ch = self.sc_buf.len();
+                    feed_input(&mut self.inputs, 1, &self.sc_buf, sc_ch, (start, n));
+                } else {
+                    self.inputs.clear_bus(1, n);
+                }
+            }
             let k = self.notes.iter().position(|e| e.time() >= end).unwrap_or(self.notes.len());
             let offset = u32::try_from(start).unwrap_or(u32::MAX);
             let notes = self.notes.get(..k).unwrap_or(&[]);
@@ -383,6 +429,7 @@ impl Plugin for Vst3Plugin {
             start += n;
         }
         self.controls.clear();
+        self.sc_frames = 0;
     }
 
     fn latency(&self) -> usize {
@@ -407,22 +454,30 @@ impl Plugin for Vst3Plugin {
     }
 
     fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
+        self.note_on_ch(offset, 0, note, velocity);
+    }
+
+    fn note_on_ch(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
         if note > 127 || !self.event_input {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_note(NoteEvent::On { time, key: note, velocity: f32::from(velocity.min(127)) / 127.0 });
+        self.push_note(NoteEvent::On { time, channel: channel & 0x0F, key: note, velocity: f32::from(velocity.min(127)) / 127.0 });
         if let Some(h) = self.held.get_mut(note as usize) {
             *h = true;
         }
     }
 
     fn note_off(&mut self, offset: usize, note: u8) {
+        self.note_off_ch(offset, 0, note);
+    }
+
+    fn note_off_ch(&mut self, offset: usize, channel: u8, note: u8) {
         if note > 127 || !self.event_input {
             return;
         }
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
-        self.push_note(NoteEvent::Off { time, key: note });
+        self.push_note(NoteEvent::Off { time, channel: channel & 0x0F, key: note });
         if let Some(h) = self.held.get_mut(note as usize) {
             *h = false;
         }
@@ -431,17 +486,35 @@ impl Plugin for Vst3Plugin {
     fn midi(&mut self, offset: usize, msg: [u8; 3]) {
         let time = u32::try_from(offset).unwrap_or(u32::MAX);
         let [_, d1, d2] = msg.map(|b| b & 0x7F);
+        let channel = msg[0] & 0x0F;
         let (ctrl, value) = match msg[0] & 0xF0 {
             0xB0 => (usize::from(d1), f64::from(d2) / 127.0),
+            0xC0 => {
+                if let Some((id, steps)) = self.program_change
+                    && self.controls.len() < self.controls.capacity()
+                {
+                    let denom = f64::from(steps.max(1));
+                    let value = (f64::from(d1) / denom).clamp(0.0, 1.0);
+                    self.controls.push((time, id, value));
+                }
+                return;
+            }
             0xD0 => (AFTERTOUCH, f64::from(d1) / 127.0),
             0xE0 => (PITCH_BEND, f64::from(u16::from(d2) << 7 | u16::from(d1)) / 16383.0),
             0xA0 if self.event_input => {
-                self.push_note(NoteEvent::Pressure { time, key: d1, pressure: f32::from(d2) / 127.0 });
+                self.push_note(NoteEvent::Pressure { time, channel, key: d1, pressure: f32::from(d2) / 127.0 });
                 return;
             }
             _ => return,
         };
-        if let Some(&Some(id)) = self.midi_map.get(ctrl)
+        let mapped = self
+            .midi_map
+            .get(usize::from(channel))
+            .and_then(|m| m.get(ctrl))
+            .copied()
+            .flatten()
+            .or_else(|| self.midi_map[0].get(ctrl).copied().flatten());
+        if let Some(id) = mapped
             && self.controls.len() < self.controls.capacity()
         {
             self.controls.push((time, id, value));
@@ -603,11 +676,11 @@ mod tests {
     fn reset_keeps_room_to_release_every_held_key() {
         let mut notes = Vec::with_capacity(EVENT_CAP);
         for i in 0..EVENT_CAP {
-            push_sorted(&mut notes, NoteEvent::Off { time: i as u32, key: (i % 4) as u8 });
+            push_sorted(&mut notes, NoteEvent::Off { time: i as u32, channel: 0, key: (i % 4) as u8 });
         }
         keep_releases(&mut notes);
         for key in 0..128u8 {
-            push_sorted(&mut notes, NoteEvent::Off { time: 0, key });
+            push_sorted(&mut notes, NoteEvent::Off { time: 0, channel: 0, key });
         }
         for key in 0..128u8 {
             assert!(notes.iter().any(|e| matches!(*e, NoteEvent::Off { key: k, .. } if k == key)), "key {key} was never released");

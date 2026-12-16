@@ -1,6 +1,45 @@
-use super::{BusId, Route, Session, Track, TrackKind};
+use super::{BusId, Route, Session, Track, TrackId, TrackKind};
 use std::collections::HashMap;
 use std::sync::Arc;
+
+/// Returns the optional external sidechain key bus assigned to `(track_id, slot)` via
+/// `session.edit.values["sidechain.<track_id>.<slot>"]`.
+pub(crate) fn insert_sidechain_bus(s: &Session, track_id: TrackId, slot: usize) -> Option<BusId> {
+    let key = format!("sidechain.{}.{slot}", track_id.0);
+    let raw = s.edit.values.get(&key).copied()?;
+    let id = raw.round();
+    if id >= 1.0 && id.is_finite() {
+        let bid = BusId(id as u64);
+        s.bus(bid).map(|_| bid)
+    } else {
+        None
+    }
+}
+
+/// Parses a direct MIDI-to-plugin output route (`Route::Hardware("PLUGIN:<track_id>:<slot>")`)
+/// without allocating on the audio thread.
+pub(crate) fn parse_plugin_midi_route(route: &Route) -> Option<(TrackId, usize)> {
+    let Route::Hardware(s) = route else { return None };
+    let rest = s.strip_prefix("PLUGIN:")?;
+    let (tid_str, slot_str) = rest.split_once(':')?;
+    let tid = tid_str.parse::<u64>().ok()?;
+    let slot = slot_str.parse::<usize>().ok()?;
+    Some((TrackId(tid), slot))
+}
+
+/// True when any live MIDI/instrument track routes MIDI directly into an insert plugin on `t`.
+pub(crate) fn track_has_plugin_midi(s: &Session, t: &Track) -> bool {
+    s.tracks.iter().any(|src| {
+        !src.inactive
+            && src.id != t.id
+            && parse_plugin_midi_route(&src.mixer.output).is_some_and(|(target_id, _)| target_id == t.id)
+    })
+}
+
+/// True when any active insert on `t` reads an external sidechain bus.
+pub(crate) fn track_has_sidechain(s: &Session, t: &Track) -> bool {
+    t.mixer.inserts.iter().enumerate().any(|(idx, ins)| ins.is_some() && insert_sidechain_bus(s, t.id, idx).is_some())
+}
 
 /// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
@@ -30,14 +69,24 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
         b.id.hash(&mut h);
         b.format.hash(&mut h);
     }
+    for (k, v) in &s.edit.values {
+        if k.starts_with("sidechain.") {
+            k.hash(&mut h);
+            v.to_bits().hash(&mut h);
+        }
+    }
     s.main_format().hash(&mut h);
     h.finish() as usize
 }
 
-/// Audio/instrument tracks first, then auxes ordered so bus producers come before consumers.
+/// MIDI tracks first (so direct MIDI-to-plugin routes populate before audio/instrument strips),
+/// then audio/instrument tracks, then auxes ordered so bus producers come before consumers.
 pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
-    let mut order: Vec<usize> =
-        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
+    let mut order: Vec<usize> = (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| t.kind == TrackKind::Midi)).collect();
+    order.extend(
+        (0..s.tracks.len())
+            .filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Midi | TrackKind::Aux | TrackKind::Folder))),
+    );
     let mut auxes: Vec<usize> =
         (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();
     if let Some(depths) = acyclic_aux_depths(s, &auxes) {

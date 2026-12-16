@@ -192,6 +192,37 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
     ensure_scanned(r).scanned.clone().unwrap_or_default()
 }
 
+/// Replaces the extra user-configured VST3 search folders and clears the cached scan so the next
+/// scan picks them up. Does not block on a running scan.
+pub fn set_extra_search_dirs(dirs: Vec<PathBuf>) {
+    let mut r = lock();
+    if r.extra_dirs != dirs {
+        r.extra_dirs = dirs;
+        r.scanned = None;
+        r.failed.clear();
+    }
+}
+
+/// Returns the user-configured extra VST3 search folders.
+pub fn extra_search_dirs() -> Vec<PathBuf> {
+    lock().extra_dirs.clone()
+}
+
+/// Clears the cached scan (and remembered failures) and starts a fresh background scan.
+pub fn rescan_in_background() -> crate::ScanState {
+    {
+        let mut r = lock();
+        if r.scanning || r.background {
+            let (done, total) = crate::isolated::progress();
+            return crate::ScanState::Scanning { done, total };
+        }
+        r.scanned = None;
+        r.failed.clear();
+        r.force_next = true;
+    }
+    scan_in_background()
+}
+
 /// The list if the scan is done; otherwise starts it on a background thread (once) and says how
 /// far it got. Only with helper processes: an in-process scan stays where it was asked from,
 /// because a module must be entered on the thread that will run its exit.

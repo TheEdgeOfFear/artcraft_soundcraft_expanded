@@ -19,6 +19,42 @@ const PRESET_FORMAT: &str = "soundcraft-track-preset";
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!("track.unpin_all", "Unpin All Tracks", ["Track"], None, "{} — unpins every pinned track in the Edit window", has_tracks, |e, _| {
+            let s = e.session_mut();
+            let mut count = 0usize;
+            for t in &mut s.tracks {
+                if t.pinned {
+                    t.pinned = false;
+                    count += 1;
+                }
+            }
+            let keys: Vec<String> = s.edit.flags.iter().filter(|k| k.starts_with("track.pinned.")).cloned().collect();
+            for k in &keys {
+                s.edit.set_flag(k, false);
+            }
+            Ok(json!({"unpinned": count.max(keys.len())}))
+        }),
+        cmd!(
+            "track.mpe",
+            "MIDI Polyphonic Expression (MPE)",
+            ["Track"],
+            None,
+            "{tracks?, enabled?: bool} — enables or disables per-note MPE channel preservation on MIDI/instrument tracks; toggles when `enabled` is omitted",
+            has_selection,
+            |e, p| {
+                let tracks = tracks_required(e, "track.mpe", p)?;
+                let want = p.get("enabled").and_then(Value::as_bool);
+                let s = e.session_mut();
+                let mut out = Vec::new();
+                for t in tracks {
+                    let key = format!("track.mpe.{}", t.0);
+                    let on = want.unwrap_or(!s.edit.flag(&key));
+                    s.edit.set_flag(&key, on);
+                    out.push(json!({"track": t.0, "mpe": on}));
+                }
+                Ok(json!({"tracks": out}))
+            }
+        ),
         cmd!(
             "track.object",
             "Object / Bed",

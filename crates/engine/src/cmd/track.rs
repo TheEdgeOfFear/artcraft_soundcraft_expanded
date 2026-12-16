@@ -87,7 +87,23 @@ pub fn specs() -> Vec<CommandSpec> {
             |t, v| t.hidden = v,
             |t| t.hidden
         )),
-        cmd!("track.pin", "Pin Track", [], None, "{tracks?}", has_selection, |e, p| flag(e, p, "track.pin", |t, v| t.pinned = v, |t| t.pinned)),
+        cmd!("track.pin", "Pin Track", ["Track"], None, "{tracks?, pinned?: bool}", has_selection, |e, p| {
+            let tracks = tracks_required(e, "track.pin", p)?;
+            let want = p.get("pinned").or_else(|| p.get("value")).and_then(Value::as_bool);
+            let s = e.session_mut();
+            let mut out = Vec::new();
+            for tid in tracks {
+                let key = format!("track.pinned.{}", tid.0);
+                let cur = s.track(tid).is_some_and(|t| t.pinned) || s.edit.flag(&key);
+                let on = want.unwrap_or(!cur);
+                if let Some(t) = s.track_mut(tid) {
+                    t.pinned = on;
+                }
+                s.edit.set_flag(&key, on);
+                out.push(json!({"track": tid.0, "pinned": on}));
+            }
+            Ok(json!({"tracks": out}))
+        }),
         cmd!("track.move", "Move Track", [], None, "{track, to: index}", has_tracks, move_track),
         cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
             e,
@@ -1102,8 +1118,12 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     if let Route::Hardware(name) = &r
         && create_bus
         && !name.to_ascii_lowercase().starts_with("in ")
-        // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`.
+        // A MIDI input (device and channel) of a MIDI or instrument track, see `MidiInput`,
+        // an external hardware MIDI output (`MIDIOUT:<port>`), or a direct plugin MIDI input
+        // (`PLUGIN:<track_id>:<slot>`).
         && !name.starts_with("MIDI:")
+        && !name.starts_with("MIDIOUT:")
+        && !name.starts_with("PLUGIN:")
     {
         let fmt = tracks
             .first()

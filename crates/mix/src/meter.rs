@@ -62,6 +62,19 @@ impl StripMeter {
         self.peak = [self.peaks.first().copied().unwrap_or(0.0), self.peaks.get(1.min(last)).copied().unwrap_or(0.0)];
         self.gain_reduction_db = gr;
     }
+
+    /// Update meter peaks from MIDI activity (`0.0..=1.0`) on pure MIDI tracks that carry no audio.
+    pub(crate) fn measure_midi(&mut self, level: f32) {
+        let v = if level.is_finite() { level.clamp(0.0, 1.0) } else { 0.0 };
+        if self.peaks.len() != 2 {
+            self.peaks.resize(2, 0.0);
+        }
+        for p in &mut self.peaks {
+            *p = v;
+        }
+        self.peak = [v, v];
+        self.gain_reduction_db = 0.0;
+    }
 }
 
 /// The larger of two meter levels; a NaN (from a misbehaving plugin) never wins or sticks.

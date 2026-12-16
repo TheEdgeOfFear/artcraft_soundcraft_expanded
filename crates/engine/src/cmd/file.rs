@@ -111,6 +111,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo}", always, bounce),
+        cmd!(noundo "file.batch_bounce", "Batch Stem Bounce...", ["File"], None, "{dir, jobs: [{name, kind: main|bus|solo|mute, bus?, tracks?, normalize?}], format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, batch_bounce),
         cmd!(noundo "file.bounce_stems", "Bounce Stems...", [], None, "{dir, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, dither?: true, fold_down?: stereo}", has_tracks, |e, p| {
             let dir = str_param(p, "dir").ok_or_else(|| bad("file.bounce_stems", "`dir` required"))?.to_string();
             let r = range_param(e, "file.bounce_stems", p)?;
@@ -436,6 +437,81 @@ fn write_score(e: &mut Engine, p: &Value, id: &str, svg: bool) -> Result<Value> 
     crate::io::write_file(&path, text.as_bytes())?;
     let measures = parts.iter().map(|p| p.measures.len()).max().unwrap_or(0);
     Ok(json!({"path": path, "parts": parts.len(), "measures": measures}))
+}
+
+/// Builds a modified session snapshot for one batch deliverable job:
+/// - `kind == "main"` or `"bus"`: keeps the session routing as-is (for `"bus"`, caller passes `Some(bus)`).
+/// - `kind == "solo"`: clears existing solos and solos only `tracks`.
+/// - `kind == "mute"`: mutes `tracks` (e.g. Instrumental mix with vocals muted).
+pub fn session_for_batch_job(base: &soundcraft_model::Session, kind: &str, tracks: &[TrackId]) -> std::sync::Arc<soundcraft_model::Session> {
+    let mut cloned = base.clone();
+    match kind {
+        "solo" => {
+            for t in &mut cloned.tracks {
+                t.mixer.solo = tracks.contains(&t.id);
+            }
+        }
+        "mute" => {
+            for t in &mut cloned.tracks {
+                if tracks.contains(&t.id) {
+                    t.mixer.mute = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    std::sync::Arc::new(cloned)
+}
+
+fn batch_bounce(e: &mut Engine, p: &Value) -> Result<Value> {
+    let dir = str_param(p, "dir").ok_or_else(|| bad("file.batch_bounce", "`dir` required"))?;
+    let jobs = p.get("jobs").and_then(Value::as_array).ok_or_else(|| bad("file.batch_bounce", "`jobs` array required"))?;
+    if jobs.is_empty() {
+        return Err(bad("file.batch_bounce", "`jobs` must not be empty"));
+    }
+    let r = range_param(e, "file.batch_bounce", p)?;
+    let r = if r.is_empty() { soundcraft_time::Range::new(0, e.session().content_end().max(1)) } else { r };
+    let format_name = str_param(p, "format").unwrap_or("wav");
+    let format = craft_audio::encode_format_for(format_name).ok_or_else(|| {
+        let supported = craft_audio::ENCODE_EXTENSIONS.join(", ");
+        bad("file.batch_bounce", format!("cannot write `{format_name}` files (supported: {supported})"))
+    })?;
+    let ext = format.extension();
+    let bit_depth = match p.get("bit_depth").map(|b| b.to_string().trim_matches('"').to_string()).as_deref() {
+        Some("16") => craft_audio::BitDepth::Int16,
+        Some("32") | Some("32f") => craft_audio::BitDepth::Float32,
+        _ => craft_audio::BitDepth::Int24,
+    };
+    let opts = craft_audio::EncodeOptions::new(format).with_bit_depth(bit_depth).with_dither(bool_or(p, "dither", true));
+    let fold = fold_down_param(p, "file.batch_bounce")?;
+    let base_name = crate::io::sanitize_name(&e.session().name);
+    let mut results = Vec::with_capacity(jobs.len());
+    for (idx, job) in jobs.iter().enumerate() {
+        let name = job
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .map_or_else(|| format!("Deliverable {}", idx + 1), str::to_string);
+        let kind = job.get("kind").and_then(Value::as_str).unwrap_or("main");
+        let bus = job.get("bus").and_then(Value::as_u64).map(soundcraft_model::BusId);
+        let tracks: Vec<TrackId> =
+            job.get("tracks").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_u64).map(TrackId).collect()).unwrap_or_default();
+        let normalize = job.get("normalize").and_then(Value::as_bool).unwrap_or(false);
+        let snap = session_for_batch_job(e.session(), kind, &tracks);
+        let file_name = format!("{base_name} - {}.{ext}", crate::io::sanitize_name(&name));
+        let path = std::path::Path::new(dir).join(file_name);
+        let bounce = crate::io::Bounce::new(snap, &path, r, &opts, if kind == "bus" { bus } else { None }, normalize, fold)?;
+        let done = bounce.run()?;
+        results.push(json!({
+            "name": name,
+            "path": path.to_string_lossy(),
+            "bytes": done.bytes,
+            "peak_db": done.peak_db,
+            "true_peak_db": done.true_peak_db,
+            "lufs": done.lufs,
+        }));
+    }
+    Ok(json!({"results": results}))
 }
 
 #[cfg(test)]

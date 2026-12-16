@@ -20,6 +20,7 @@ pub mod appearance;
 pub mod bounce;
 pub mod channel_titles;
 pub mod control;
+pub mod control_surface;
 pub mod credits;
 pub mod dialogs;
 pub mod docking;
@@ -39,6 +40,7 @@ pub mod panels;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
+pub mod studio_tools;
 pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
@@ -164,6 +166,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// Persisted preference values across all Preferences tabs.
+    #[serde(default)]
+    pub prefs_values: preferences::PreferencesValues,
     /// This computer's Media Folders (Preferences › Operation).
     #[cfg(any(unix, windows))]
     pub media_catalog: soundcraft_engine::managed::Settings,
@@ -199,6 +204,14 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    /// Extra user-configured VST3 plugin folders (Preferences › Processing).
+    pub vst3_paths: Vec<String>,
+    /// Automatically connect to a Behringer X-Touch One / Mackie Control Universal surface when plugged in.
+    pub control_surface_auto: bool,
+    /// Optional manual MIDI input port override for the MCU control surface.
+    pub control_surface_in: Option<String>,
+    /// Optional manual MIDI output port override for the MCU control surface.
+    pub control_surface_out: Option<String>,
 }
 
 impl Default for UiState {
@@ -248,6 +261,7 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            prefs_values: preferences::PreferencesValues::default(),
             #[cfg(any(unix, windows))]
             media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
@@ -273,6 +287,10 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            vst3_paths: Vec::new(),
+            control_surface_auto: true,
+            control_surface_in: None,
+            control_surface_out: None,
         }
     }
 }
@@ -425,6 +443,12 @@ pub struct SoundApp {
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
     pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    /// External hardware MIDI output (amp modeler patch switching, hardware synths, MIDI Clock).
+    pub midi_out: soundcraft_playback::midi_out::MidiOutHub,
+    /// Last timeline position scanned for outgoing external MIDI events.
+    pub(crate) midi_out_last_pos: Samples,
+    /// Fractional 24-PPQN MIDI clock pulse accumulator during playback.
+    pub(crate) midi_out_clock_accum: f64,
     /// When the MIDI ports were last looked for (app uptime, seconds).
     midi_scan_at: f64,
     /// MIDI played during the current record pass.
@@ -460,6 +484,7 @@ pub struct SoundApp {
     /// Folder for user plugin presets (native apps set it).
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
+    last_auto_backup: Option<std::time::Instant>,
     pub dialogs: dialogs::Dialogs,
     pub aaf_import: aaf_import::ImportState,
     pub(crate) updates_rt: updates_ui::Runtime,
@@ -609,6 +634,10 @@ pub struct SoundApp {
     pub imports: import::Imports,
     #[cfg(any(unix, windows))]
     pub media: media_catalog::MediaCatalog,
+    /// Behringer X-Touch One / Mackie Control Universal surface bridge.
+    pub control_surface: control_surface::ControlSurfaceState,
+    /// Studio Utilities Hub & Batch Stem Bounce Queue state.
+    pub studio_tools: studio_tools::StudioToolsState,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]

@@ -39,6 +39,66 @@ impl SoundApp {
         self.autosave_to(&dir);
     }
 
+    /// Periodic Session File Auto Backup controlled by Preferences › Operation › Auto Backup.
+    pub(crate) fn auto_backup(&mut self) {
+        let enabled = self.ui.prefs_values.get_bool(&crate::preferences::pref_key(crate::preferences::PreferencesPage::Operation, "Auto Backup", "Enable Session File Auto Backup"), false);
+        if !enabled || self.engine.transport.recording || !self.has_unsaved_changes() {
+            return;
+        }
+        let Some(session_path) = self.engine.path.clone() else { return };
+        let minutes = self
+            .ui
+            .prefs_values
+            .get_usize(&crate::preferences::pref_key(crate::preferences::PreferencesPage::Operation, "Auto Backup", "Backup Every"), 5)
+            .clamp(1, 120);
+        let keep = self
+            .ui
+            .prefs_values
+            .get_usize(
+                &crate::preferences::pref_key(crate::preferences::PreferencesPage::Operation, "Auto Backup", "Keep Most Recent Session Backups"),
+                10,
+            )
+            .clamp(1, 100);
+        let last = *self.last_auto_backup.get_or_insert_with(std::time::Instant::now);
+        if last.elapsed().as_secs() < (minutes as u64).saturating_mul(60) {
+            return;
+        }
+        self.last_auto_backup = Some(std::time::Instant::now());
+        self.capture_plugin_states();
+        let src_path = std::path::Path::new(&session_path);
+        let Some(parent) = src_path.parent().filter(|p| !p.as_os_str().is_empty()) else { return };
+        let backup_dir = parent.join("Session File Backups");
+        if std::fs::create_dir_all(&backup_dir).is_err() {
+            return;
+        }
+        let stem = src_path.file_stem().and_then(std::ffi::OsStr::to_str).unwrap_or("Session");
+        let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+        let stamp = chrono::DateTime::from_timestamp(secs, 0).map_or_else(|| secs.to_string(), |dt| dt.format("%Y%m%d_%H%M%S").to_string());
+        let target = backup_dir.join(format!("{stem}.bak.{stamp}.scraft"));
+        if let Ok(json) = serde_json::to_string_pretty(self.engine.session()) {
+            let _ = std::fs::write(&target, json);
+            if let Ok(entries) = std::fs::read_dir(&backup_dir) {
+                let mut backups: Vec<(std::time::SystemTime, std::path::PathBuf)> = entries
+                    .flatten()
+                    .filter_map(|e| {
+                        let p = e.path();
+                        if p.extension().and_then(std::ffi::OsStr::to_str) == Some("scraft")
+                            && let Ok(m) = e.metadata().and_then(|m| m.modified())
+                        {
+                            Some((m, p))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                backups.sort_by_key(|(m, _)| std::cmp::Reverse(*m));
+                for (_, old) in backups.into_iter().skip(keep) {
+                    let _ = std::fs::remove_file(old);
+                }
+            }
+        }
+    }
+
     /// Autosave a modified session within a second of every change, also while recording. The
     /// plugins' own state reaches the session every two minutes (`autosave`).
     pub(super) fn autosave_changes(&mut self) {

@@ -492,10 +492,40 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
     let combo = egui::ComboBox::from_id_salt(id).width(300.0).selected_text(shown).show_ui(ui, |ui| {
         ui.selectable_value(value, None, crate::localized_format!("Default ({default})", default = default));
         for d in devices {
-            ui.selectable_value(value, Some(d.name.clone()), format!("{} ({} ch)", d.name, d.max_channels));
+            let label = if d.max_channels == 0 { d.name.clone() } else { format!("{} ({} ch)", d.name, d.max_channels) };
+            ui.selectable_value(value, Some(d.name.clone()), label);
         }
     });
     combo.response.accessible_name(crate::localization::text(name));
+}
+
+/// Ensures the active ASIO device remains listed and selectable even when single-instance driver probing hides it.
+fn with_active_asio_device(devices: &[DeviceInfo], is_asio: bool, active_name: Option<&str>, active_rate: u32, active_channels: u16) -> Vec<DeviceInfo> {
+    let mut out = devices.to_vec();
+    if is_asio
+        && let Some(name) = active_name
+        && !name.is_empty()
+        && !out.iter().any(|d| d.name == name)
+    {
+        let has_default = out.iter().any(|d| d.is_default);
+        let mut sample_rates = soundcraft_playback::devices::STANDARD_RATES.to_vec();
+        if active_rate > 0 && !sample_rates.contains(&active_rate) {
+            sample_rates.push(active_rate);
+            sample_rates.sort_unstable();
+        }
+        out.insert(
+            0,
+            DeviceInfo {
+                name: name.to_string(),
+                is_default: !has_default,
+                max_channels: active_channels,
+                sample_rates,
+                buffer_min: None,
+                buffer_max: None,
+            },
+        );
+    }
+    out
 }
 
 /// Optional-number picker with a Device default entry and a unit, labelled for accessibility.
@@ -530,7 +560,7 @@ fn midi_event_text(e: &soundcraft_mix::LiveMidi) -> String {
 
 /// The MIDI inputs of Setup › Playback Engine: every input port with a switch, and on request what
 /// arrives from it, to see that a keyboard gets through.
-fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
+pub(crate) fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     ui.strong("MIDI inputs");
     let Some(m) = &app.midi_inputs else {
         ui.weak("No audio engine, so MIDI devices are not opened.");
@@ -564,13 +594,19 @@ fn midi_inputs(app: &mut SoundApp, ui: &mut egui::Ui) {
     egui::Grid::new("pe-midi").num_columns(3).show(ui, |ui| {
         for p in &ports {
             let mut on = p.enabled;
-            if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
+            let is_mcu = soundcraft_playback::mcu::is_mcu_port(&p.name);
+            if is_mcu {
+                ui.add_enabled_ui(false, |ui| crate::widgets::checkbox(ui, &mut on, &p.name))
+                    .response
+                    .on_disabled_hover_text(crate::localization::text("Managed by Control Surface (Preferences > MIDI)"));
+            } else if crate::widgets::checkbox(ui, &mut on, &p.name).on_hover_text("Play and record from this device").changed() {
                 toggle = Some((p.name.clone(), on));
             }
-            match (p.enabled, p.open) {
-                (false, _) => ui.weak("off"),
-                (true, true) => ui.label("connected"),
-                (true, false) => ui.colored_label(ui.visuals().warn_fg_color, "could not be opened"),
+            match (is_mcu, p.enabled, p.open) {
+                (true, _, _) => ui.weak(crate::localization::text("control surface")),
+                (false, false, _) => ui.weak("off"),
+                (false, true, true) => ui.label("connected"),
+                (false, true, false) => ui.colored_label(ui.visuals().warn_fg_color, "could not be opened"),
             };
             let shown = &mut debug.entry(p.name.clone()).or_default().0;
             if ui.selectable_label(*shown, "Test").on_hover_text("Show what arrives from this device").clicked() {
@@ -644,7 +680,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let mut refresh = false;
     let mut apply = false;
     let systems = audio_systems(ctx, false);
-    win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
+    win(ctx, &mut open, "Playback Engine", vec2(480.0, 520.0), |ui| {
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         let t = Tokens::current();
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             let system_label = ui.label(crate::localization::text("Audio system"));
@@ -665,13 +702,21 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             system.response.labelled_by(system_label.id);
             ui.end_row();
             let sys = chosen_system(&systems, &draft);
+            let is_asio = sys.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"));
+            let active_player = app.player.as_ref().filter(|p| !p.silent);
+            let active_name = active_player.map(|p| p.device_name.as_str());
+            let active_rate = active_player.map_or(0, |p| p.device_rate);
+            let active_out_ch = active_player.map_or(0, |p| p.device_channels);
+            let active_in_ch = app.recorder.as_ref().map_or(0u16, |r| u16::try_from(r.channels).unwrap_or(0));
+            let outputs = with_active_asio_device(sys.map_or(&[][..], |s| &s.outputs), is_asio, active_name, active_rate, active_out_ch);
+            let inputs = with_active_asio_device(sys.map_or(&[][..], |s| &s.inputs), is_asio, active_name, active_rate, active_in_ch);
             ui.label(crate::localization::text("Output device"));
-            device_combo(ui, "pe-out", "Output device", &mut draft.output, sys.map_or(&[][..], |s| &s.outputs));
+            device_combo(ui, "pe-out", "Output device", &mut draft.output, &outputs);
             ui.end_row();
             ui.label(crate::localization::text("Input device"));
-            device_combo(ui, "pe-in", "Input device", &mut draft.input, sys.map_or(&[][..], |s| &s.inputs));
+            device_combo(ui, "pe-in", "Input device", &mut draft.input, &inputs);
             ui.end_row();
-            let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
+            let out = chosen_device(&outputs, draft.output.as_deref());
             ui.label(crate::localization::text("Sample rate"));
             number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
             ui.end_row();
@@ -745,10 +790,52 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.end_row();
         });
         ui.label(
-            egui::RichText::new(crate::localization::text("The mix runs in 512-sample blocks; the buffer size sets the device's own latency."))
-                .small()
-                .color(t.text_dim),
+            egui::RichText::new(crate::localization::text(
+                "The mix adapts to the device buffer (down to 32-128 samples on ASIO) for low-latency live guitar monitoring.",
+            ))
+            .small()
+            .color(t.text_dim),
         );
+        if let Some(p) = &app.player
+            && !p.silent
+            && p.device_rate > 0
+            && let Some(buf) = p.device_buffer_running.or(p.device_buffer)
+        {
+            let rt_ms = (f64::from(buf) * 2.0 / f64::from(p.device_rate)) * 1000.0;
+            ui.label(
+                egui::RichText::new(format!("Estimated round-trip buffer latency: {rt_ms:.2} ms ({buf} samples @ {} Hz)", p.device_rate))
+                    .small()
+                    .color(t.accent),
+            );
+        }
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(crate::localization::text("Recording Latency Offset (ms):"));
+            let mut ms = f32::from(draft.recording_offset_tenths_ms as i16) * 0.1;
+            if ui.add(egui::DragValue::new(&mut ms).range(-50.0..=50.0).speed(0.1).fixed_decimals(1).suffix(" ms")).changed() {
+                draft.recording_offset_tenths_ms = (ms * 10.0).round() as i32;
+            }
+            if draft.recording_offset_tenths_ms != 0 && ui.small_button("Reset").clicked() {
+                draft.recording_offset_tenths_ms = 0;
+            }
+        });
+        ui.horizontal(|ui| {
+            let midi_out_label = ui.label(crate::localization::text("External MIDI Output:"));
+            let cur_out = draft.midi_out_port.as_deref().unwrap_or("None");
+            let combo = egui::ComboBox::from_id_salt("pe-midi-out").selected_text(cur_out).show_ui(ui, |ui| {
+                if ui.selectable_label(draft.midi_out_port.is_none(), "None").clicked() {
+                    draft.midi_out_port = None;
+                }
+                for port in soundcraft_playback::midi_out::MidiOutHub::list_ports() {
+                    let sel = draft.midi_out_port.as_deref() == Some(port.as_str());
+                    if ui.selectable_label(sel, &port).clicked() {
+                        draft.midi_out_port = Some(port);
+                    }
+                }
+            });
+            combo.response.labelled_by(midi_out_label.id);
+            crate::widgets::checkbox(ui, &mut draft.midi_clock_out, crate::localization::text("Send MIDI Clock (24 PPQN)"));
+        });
         let mut dc = app.engine.session().edit.delay_compensation;
         if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
             let _ = app.run("options.delay_compensation", json!({"value": dc}));
@@ -758,6 +845,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         }
         ui.separator();
         midi_inputs(app, ui);
+        });
     });
     if refresh {
         audio_systems(ctx, true);

@@ -177,25 +177,63 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
     }
-    // Tracks.
-    let mut y = tl.min.y - app.edit_layout.scroll_y;
-    app.edit_layout.rows.clear();
-    let mut content_h = 0.0;
-    for t in app.engine.session().tracks.iter().filter(|x| in_edit_window(app.engine.session(), x)) {
-        let h = track_height(t);
-        app.edit_layout.rows.push((t.id.0, [full.min.x, y, tl.max.x, y + h]));
-        y += h + 1.0;
-        content_h += h + 1.0;
+    // Partition visible tracks into pinned (sticky at top of timeline) and scrollable tracks.
+    let mut pinned_rows: Vec<(u64, [f32; 4])> = Vec::new();
+    let mut scroll_rows: Vec<(u64, [f32; 4])> = Vec::new();
+    let mut pinned_h = 0.0f32;
+    {
+        let sess = app.engine.session();
+        let mut y_pin = tl.min.y;
+        for tr in sess.tracks.iter().filter(|x| in_edit_window(sess, x) && sess.edit.flag(&format!("track.pinned.{}", x.id.0))) {
+            let h = track_height(tr);
+            pinned_rows.push((tr.id.0, [full.min.x, y_pin, tl.max.x, y_pin + h]));
+            y_pin += h + 1.0;
+            pinned_h += h + 1.0;
+        }
     }
+    let max_pin_h = (tl.height() * 0.6).max(0.0);
+    let visible_pin_h = pinned_h.min(max_pin_h);
+    let divider_h = if visible_pin_h > 0.0 { 3.0 } else { 0.0 };
+    let scroll_top = tl.min.y + visible_pin_h + divider_h;
+    let scroll_viewport_h = (tl.max.y - scroll_top).max(1.0);
+
+    let mut y = scroll_top - app.edit_layout.scroll_y;
+    let mut content_h = 0.0;
+    {
+        let sess = app.engine.session();
+        for tr in sess.tracks.iter().filter(|x| in_edit_window(sess, x) && !sess.edit.flag(&format!("track.pinned.{}", x.id.0))) {
+            let h = track_height(tr);
+            scroll_rows.push((tr.id.0, [full.min.x, y, tl.max.x, y + h]));
+            y += h + 1.0;
+            content_h += h + 1.0;
+        }
+    }
+    app.edit_layout.rows.clear();
+    app.edit_layout.rows.extend_from_slice(&pinned_rows);
+    app.edit_layout.rows.extend_from_slice(&scroll_rows);
     app.edit_layout.content_h = content_h;
-    let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
+
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
-    for (id, r) in app.edit_layout.rows.clone() {
+    if visible_pin_h > 0.0 {
+        let pin_clip = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.min.y + visible_pin_h));
+        for &(id, r) in &pinned_rows {
+            let row = rect(r);
+            if row.max.y >= pin_clip.min.y && row.min.y <= pin_clip.max.y {
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
+                child.set_clip_rect(pin_clip);
+                track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
+            }
+        }
+        let div = Rect::from_min_max(pos2(full.min.x, tl.min.y + visible_pin_h), pos2(tl.max.x, scroll_top));
+        ui.painter().rect_filled(div, 0.0, t.accent_dark);
+    }
+    let scroll_clip = Rect::from_min_max(pos2(full.min.x, scroll_top), pos2(full.max.x, tl.max.y));
+    for &(id, r) in &scroll_rows {
         let row = rect(r);
-        if row.max.y >= clip_rect.min.y && row.min.y <= clip_rect.max.y {
+        if row.max.y >= scroll_clip.min.y && row.min.y <= scroll_clip.max.y {
             let mut child = ui.new_child(egui::UiBuilder::new().max_rect(row));
-            child.set_clip_rect(clip_rect);
+            child.set_clip_rect(scroll_clip);
             track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
         }
     }
@@ -204,7 +242,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
         ui.ctx().request_repaint();
     }
     // Below the tracks a click clears the selection and a double-click opens New Tracks.
-    let empty = Rect::from_min_max(pos2(full.min.x, y.max(tl.min.y)), tl.max);
+    let empty = Rect::from_min_max(pos2(full.min.x, y.max(scroll_top)), tl.max);
     if empty.height() > 4.0 {
         let resp = ui.interact(empty, ui.scope_id().with("empty"), Sense::click());
         if resp.double_clicked() {
@@ -219,16 +257,16 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let sb = Rect::from_min_max(pos2(tl.min.x, full.max.y - hscroll_h), pos2(tl.max.x, full.max.y));
     hscrollbar(app, ui, sb, tl);
     // Vertical scrollbar gutter.
-    let vs = Rect::from_min_max(pos2(tl.max.x, tl.min.y), pos2(full.max.x, tl.max.y));
+    let vs = Rect::from_min_max(pos2(tl.max.x, scroll_top), pos2(full.max.x, tl.max.y));
     ui.painter().rect_filled(vs, 0.0, t.panel_bg);
-    if content_h > tl.height() {
-        let frac = tl.height() / content_h;
-        let off = app.edit_layout.scroll_y / content_h;
+    if content_h > scroll_viewport_h {
+        let frac = scroll_viewport_h / content_h;
+        let off = (app.edit_layout.scroll_y / content_h).clamp(0.0, 1.0 - frac);
         let thumb = Rect::from_min_size(pos2(vs.min.x + 2.0, vs.min.y + vs.height() * off), vec2(vs.width() - 4.0, (vs.height() * frac).max(20.0)));
         ui.painter().rect_filled(thumb, 3.0, t.button_hi);
         let resp = ui.interact(vs, ui.scope_id().with("vscroll"), Sense::drag());
         if resp.dragged() {
-            app.edit_layout.scroll_by(resp.drag_delta().y / frac, tl.height());
+            app.edit_layout.scroll_by(resp.drag_delta().y / frac, scroll_viewport_h);
         }
     }
 }

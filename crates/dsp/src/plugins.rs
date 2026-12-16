@@ -1,17 +1,22 @@
 //! The built-in plugins and their registry.
 
 pub mod auto_pan;
+pub mod cab_ir;
 pub mod drums;
 pub mod dynamics;
 pub mod eq;
 pub mod freq_shifter;
 pub mod harmonic;
+pub mod metal_gate;
 pub mod modulation;
+pub mod neural_amp;
+pub mod phase_align;
 pub mod pitch;
 pub mod reverb;
 pub mod sampler;
 pub mod strip;
 pub mod synth;
+pub mod tuner;
 pub mod utility;
 
 use crate::{Plugin, PluginInfo};
@@ -22,6 +27,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &eq::EQ7_INFO,
     &dynamics::COMP_INFO,
     &dynamics::GATE_INFO,
+    &metal_gate::METAL_GATE_INFO,
     &dynamics::DEESS_INFO,
     &dynamics::MAX_INFO,
     &strip::STRIP_INFO,
@@ -34,11 +40,15 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &modulation::PHASER_INFO,
     &modulation::RING_INFO,
     &freq_shifter::FREQ_SHIFTER_INFO,
+    &neural_amp::NEURAL_AMP_INFO,
+    &cab_ir::CAB_IR_INFO,
     &harmonic::SAT_INFO,
     &harmonic::LOFI_INFO,
     &harmonic::RECT_INFO,
     &harmonic::SUB_INFO,
     &pitch::PITCH_INFO,
+    &tuner::TUNER_INFO,
+    &phase_align::PHASE_ALIGN_INFO,
     &utility::SHIFT_INFO,
     &utility::GAIN_INFO,
     &utility::TRIM_INFO,
@@ -58,6 +68,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "eq_7band" => Box::new(eq::Eq7::new()),
         "compressor" => Box::new(dynamics::Compressor::new()),
         "expander_gate" => Box::new(dynamics::ExpanderGate::new()),
+        "metal_gate" => Box::new(metal_gate::MetalGate::new()),
         "de_esser" => Box::new(dynamics::DeEsser::new()),
         "maximizer" => Box::new(dynamics::Maximizer::new()),
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
@@ -70,11 +81,15 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "phaser" => Box::new(modulation::Phaser::new()),
         "ring_mod" => Box::new(modulation::RingMod::new()),
         "freq_shifter" => Box::new(freq_shifter::FreqShifter::new()),
+        "neural_amp" => Box::new(neural_amp::NeuralAmp::new()),
+        "cab_ir" => Box::new(cab_ir::CabIr::new()),
         "saturator" => Box::new(harmonic::Saturator::new()),
         "lofi" => Box::new(harmonic::LoFi::new()),
         "rectifier" => Box::new(harmonic::Rectifier::new()),
         "subharmonic" => Box::new(harmonic::SubHarmonic::new()),
         "pitch_shifter" => Box::new(pitch::PitchShifter::new()),
+        "tuner" => Box::new(tuner::ChromaticTuner::new()),
+        "phase_align" => Box::new(phase_align::PhaseAlign::new()),
         "time_shift" => Box::new(utility::TimeShift::new()),
         "gain" => Box::new(utility::Gain::new()),
         "trim" => Box::new(utility::Trim::new()),

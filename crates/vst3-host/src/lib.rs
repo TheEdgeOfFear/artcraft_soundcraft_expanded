@@ -129,6 +129,15 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
+    pub fn set_extra_search_dirs(dirs: Vec<PathBuf>) {
+        registry::set_extra_search_dirs(dirs);
+    }
+    pub fn extra_search_dirs() -> Vec<PathBuf> {
+        registry::extra_search_dirs()
+    }
+    pub fn rescan_in_background() -> ScanState {
+        registry::rescan_in_background()
+    }
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
@@ -165,6 +174,13 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
+    pub fn set_extra_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn extra_search_dirs() -> Vec<PathBuf> {
+        Vec::new()
+    }
+    pub fn rescan_in_background() -> ScanState {
+        ScanState::Ready(Vec::new())
+    }
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
@@ -196,6 +212,21 @@ pub fn scan() -> Vec<Vst3Descriptor> {
 /// Forgets the cached scan (and remembered failures) and scans again.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// Replaces the user-configured extra VST3 search folders and invalidates the scan cache.
+pub fn set_extra_search_dirs(dirs: Vec<PathBuf>) {
+    api::set_extra_search_dirs(dirs);
+}
+
+/// Returns the user-configured extra VST3 search folders.
+pub fn extra_search_dirs() -> Vec<PathBuf> {
+    api::extra_search_dirs()
+}
+
+/// Forgets the cached scan and starts a fresh background scan.
+pub fn rescan_in_background() -> ScanState {
+    api::rescan_in_background()
 }
 
 /// Where [`scan_in_background`] got to.

@@ -458,6 +458,18 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         let selected = &app.engine.session().edit.selected_tracks;
         if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
     };
+    let is_pinned = app.engine.session().edit.flag(&format!("track.pinned.{tid}"));
+    if ui.button(crate::localization::text(if is_pinned { "Unpin Track" } else { "Pin Track to Top" })).clicked() {
+        let _ = app.run("track.pin", json!({"tracks": selection, "pinned": !is_pinned}));
+    }
+    let is_midi_track = app.engine.session().track(id).is_some_and(|t| t.kind.is_midi());
+    if is_midi_track {
+        let is_mpe = app.engine.session().edit.flag(&format!("track.mpe.{tid}"));
+        if ui.button(crate::localization::text(if is_mpe { "Disable MPE" } else { "Enable MPE (Polyphonic Expression)" })).clicked() {
+            let _ = app.run("track.mpe", json!({"tracks": selection, "enabled": !is_mpe}));
+        }
+    }
+    ui.separator();
     for (label, cmd) in items {
         let label = if cmd == "track.make_inactive" {
             crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))

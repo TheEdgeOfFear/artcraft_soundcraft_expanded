@@ -869,7 +869,10 @@ mod backend {
             super::retire(&mut self.open, &listed, disabled, feed);
             let mut out = Vec::with_capacity(names.len());
             for ((name, port), (id, _)) in names.into_iter().zip(found.iter()).zip(listed.iter()) {
-                let enabled = !disabled.contains(&name);
+                // Control surfaces (Behringer X-Touch One / MCU) are claimed by `McuSurface`, not
+                // musical MIDI keyboard input, so WinMM does not block them and transport buttons
+                // never trigger synth notes.
+                let enabled = !disabled.contains(&name) && !crate::mcu::is_mcu_port(&name);
                 let mut open = self.open.iter().any(|(i, ..)| i == id);
                 if enabled && !open {
                     match connect(&name, port, feed) {

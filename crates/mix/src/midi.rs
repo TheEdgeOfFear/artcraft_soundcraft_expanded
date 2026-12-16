@@ -1,8 +1,153 @@
 use super::clips::Key;
 use super::live_midi::LiveNotes;
-use super::strip::{PluginSlot, Strip};
-use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
+use super::strip::Strip;
+use super::{ClipContent, CtrlKind, Plugin, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
+
+/// Maximum MIDI events buffered per strip or bus in one render block (fixed capacity so the
+/// audio callback never allocates).
+pub(crate) const MAX_BLOCK_MIDI: usize = 1024;
+
+/// Anything that receives MIDI events for a block: a plugin instance or a [`MidiBuffer`].
+pub(crate) trait MidiTarget {
+    fn note_on(&mut self, offset: usize, note: u8, velocity: u8);
+    fn note_off(&mut self, offset: usize, note: u8);
+    fn note_on_ch(&mut self, offset: usize, _channel: u8, note: u8, velocity: u8) {
+        self.note_on(offset, note, velocity);
+    }
+    fn note_off_ch(&mut self, offset: usize, _channel: u8, note: u8) {
+        self.note_off(offset, note);
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]);
+    fn midi_ch(&mut self, offset: usize, msg: [u8; 3]) {
+        self.midi(offset, msg);
+    }
+}
+
+impl<T: Plugin + ?Sized> MidiTarget for T {
+    fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
+        Plugin::note_on(self, offset, note, velocity);
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        Plugin::note_off(self, offset, note);
+    }
+    fn note_on_ch(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        Plugin::note_on_ch(self, offset, channel, note, velocity);
+    }
+    fn note_off_ch(&mut self, offset: usize, channel: u8, note: u8) {
+        Plugin::note_off_ch(self, offset, channel, note);
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]) {
+        Plugin::midi(self, offset, msg);
+    }
+    fn midi_ch(&mut self, offset: usize, msg: [u8; 3]) {
+        Plugin::midi_ch(self, offset, msg);
+    }
+}
+
+/// One MIDI event scheduled within a render block.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MidiEvent {
+    NoteOn { offset: usize, channel: u8, pitch: u8, velocity: u8 },
+    NoteOff { offset: usize, channel: u8, pitch: u8 },
+    Msg { offset: usize, msg: [u8; 3] },
+}
+
+/// Pre-allocated per-block MIDI event buffer shared across a strip's instrument, inserts and
+/// outgoing bus routes without allocating on the audio thread.
+pub(crate) struct MidiBuffer {
+    events: Vec<MidiEvent>,
+}
+
+impl MidiBuffer {
+    pub(crate) fn new() -> Self {
+        Self { events: Vec::with_capacity(MAX_BLOCK_MIDI) }
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.events.clear();
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.events.is_empty()
+    }
+
+    /// Peak activity level (0.0..=1.0) across all MIDI events in this block so MIDI track meters
+    /// visibly respond to notes, CCs, expression pedals, program changes, pitch bend, and pressure.
+    pub(crate) fn activity_level(&self) -> f32 {
+        let mut peak = 0.0f32;
+        for &ev in &self.events {
+            let lvl = match ev {
+                MidiEvent::NoteOn { velocity, .. } => (f32::from(velocity) / 127.0).max(0.25),
+                MidiEvent::NoteOff { .. } => 0.15,
+                MidiEvent::Msg { msg, .. } => match msg[0] & 0xF0 {
+                    0xB0 => (f32::from(msg[2] & 0x7F) / 127.0).max(0.35),
+                    0xC0 | 0xD0 | 0xE0 | 0xA0 => 0.75,
+                    _ => 0.35,
+                },
+            };
+            if lvl > peak {
+                peak = lvl;
+            }
+        }
+        peak
+    }
+
+    pub(crate) fn push(&mut self, ev: MidiEvent) {
+        if self.events.len() < self.events.capacity() {
+            self.events.push(ev);
+        }
+    }
+
+    pub(crate) fn extend_from(&mut self, other: &MidiBuffer) {
+        let room = self.events.capacity().saturating_sub(self.events.len());
+        if room > 0 {
+            self.events.extend_from_slice(other.events.get(..other.events.len().min(room)).unwrap_or(&[]));
+        }
+    }
+
+    pub(crate) fn deliver(&self, target: &mut (impl MidiTarget + ?Sized)) {
+        for &ev in &self.events {
+            match ev {
+                MidiEvent::NoteOn { offset, channel, pitch, velocity } => target.note_on_ch(offset, channel, pitch, velocity),
+                MidiEvent::NoteOff { offset, channel, pitch } => target.note_off_ch(offset, channel, pitch),
+                MidiEvent::Msg { offset, msg } => target.midi_ch(offset, msg),
+            }
+        }
+    }
+}
+
+impl MidiTarget for MidiBuffer {
+    fn note_on(&mut self, offset: usize, note: u8, velocity: u8) {
+        self.push(MidiEvent::NoteOn { offset, channel: 0, pitch: note, velocity });
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        self.push(MidiEvent::NoteOff { offset, channel: 0, pitch: note });
+    }
+    fn note_on_ch(&mut self, offset: usize, channel: u8, note: u8, velocity: u8) {
+        self.push(MidiEvent::NoteOn { offset, channel: channel & 0x0F, pitch: note, velocity });
+    }
+    fn note_off_ch(&mut self, offset: usize, channel: u8, note: u8) {
+        self.push(MidiEvent::NoteOff { offset, channel: channel & 0x0F, pitch: note });
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]) {
+        self.push(MidiEvent::Msg { offset, msg });
+    }
+    fn midi_ch(&mut self, offset: usize, msg: [u8; 3]) {
+        self.push(MidiEvent::Msg { offset, msg });
+    }
+}
+
+/// Whether MPE (per-note MIDI channel preservation) is enabled for `t`, looked up without
+/// allocating on the audio thread.
+pub(crate) fn is_mpe(s: &Session, t: &Track) -> bool {
+    const PREFIX: &str = "track.mpe.";
+    s.edit
+        .flags
+        .range::<str, _>((std::ops::Bound::Included(PREFIX), std::ops::Bound::Unbounded))
+        .take_while(|k| k.starts_with(PREFIX))
+        .any(|k| k.get(PREFIX.len()..).and_then(|id| id.parse::<u64>().ok()) == Some(t.id.0))
+}
 
 /// The track's MIDI Track Offset (`midi.offset.<id>` in the edit values), in samples. Looked up
 /// without formatting the key, since this runs on the audio thread every block.
@@ -34,12 +179,13 @@ pub(crate) fn schedule_notes(
     t: &Track,
     pos: Samples,
     frames: usize,
-    inst: &mut PluginSlot,
+    target: &mut impl MidiTarget,
     held: &mut Vec<u8>,
     live: &mut LiveNotes,
     chase: bool,
 ) {
     let sr = s.sample_rate;
+    let mpe = is_mpe(s, t);
     // MIDI Track Offsets: the track's notes sound `offset` samples later (earlier if negative), so
     // the block looks that far back into the clips.
     let offset = midi_offset(s, t);
@@ -87,8 +233,9 @@ pub(crate) fn schedule_notes(
             if on >= clip.end() {
                 continue;
             }
+            let ch = if mpe { n.channel & 0x0F } else { 0 };
             if (on >= pos && on < end) || (chase && on < pos && off > pos) {
-                inst.plugin.note_on(usize::try_from(on - pos).unwrap_or(0), n.pitch, n.velocity);
+                target.note_on_ch(usize::try_from(on - pos).unwrap_or(0), ch, n.pitch, n.velocity);
                 if !held.contains(&n.pitch) && held.len() < 128 {
                     held.push(n.pitch);
                 }
@@ -98,7 +245,7 @@ pub(crate) fn schedule_notes(
                 if live.holds(n.pitch) {
                     live.clip_off_held_back(n.pitch, at);
                 } else {
-                    inst.plugin.note_off(at, n.pitch);
+                    target.note_off_ch(at, ch, n.pitch);
                 }
                 held.retain(|p| *p != n.pitch);
             }
@@ -111,7 +258,10 @@ pub(crate) fn schedule_notes(
             }
             let at = s.tempo.tick_to_samples(base.saturating_add(tick), sr);
             if at >= pos && at < end && at < clip.end() {
-                inst.plugin.midi(usize::try_from(at - pos).unwrap_or(0), ctrl_message(c.kind, c.value, dp));
+                let ch = if mpe { c.channel & 0x0F } else { 0 };
+                let mut msg = ctrl_message(c.kind, c.value, dp);
+                msg[0] |= ch;
+                target.midi_ch(usize::try_from(at - pos).unwrap_or(0), msg);
             }
         }
     }
@@ -136,8 +286,8 @@ fn ctrl_message(kind: CtrlKind, value: i32, transpose: i64) -> [u8; 3] {
 /// Before an instrument plays from `pos`: reset its controllers, then send each one the last value
 /// it had on this track before `pos`. Returns the control changes that were given a value, bit
 /// `n` for CC `n`.
-pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut PluginSlot) -> u128 {
-    inst.plugin.midi(0, [0xB0, 121, 0]);
+pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, target: &mut impl MidiTarget) -> u128 {
+    target.midi(0, [0xB0, 121, 0]);
     let pos = pos.saturating_sub(midi_offset(s, t));
     const BEND: usize = 128;
     const PRESSURE: usize = 129;
@@ -184,7 +334,7 @@ pub(crate) fn chase_controllers(s: &Session, t: &Track, pos: Samples, inst: &mut
             n => CtrlKind::Cc(u8::try_from(n).unwrap_or(0)),
         };
         if at != i64::MIN {
-            inst.plugin.midi(0, ctrl_message(kind, value, 0));
+            target.midi(0, ctrl_message(kind, value, 0));
             if slot < 128 {
                 sent |= 1u128 << slot;
             }

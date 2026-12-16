@@ -1,6 +1,102 @@
 use super::modifiers::OPEN_EXTRA_WINDOW;
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
-use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+
+/// Active drag-and-drop state for an insert or send slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SlotDrag {
+    pub(super) is_send: bool,
+    pub(super) from_track: TrackId,
+    pub(super) from_slot: usize,
+    pub(super) label: String,
+}
+
+impl Default for SlotDrag {
+    fn default() -> Self {
+        Self { is_send: false, from_track: TrackId(0), from_slot: 0, label: String::new() }
+    }
+}
+
+fn slot_drag_id() -> egui::Id {
+    egui::Id::unique("mix_slot_drag")
+}
+
+pub(super) fn begin_slot_drag(ctx: &egui::Context, drag: SlotDrag) {
+    ctx.data_mut(|d| d.insert_temp(slot_drag_id(), drag));
+}
+
+pub(super) fn active_slot_drag(ctx: &egui::Context) -> Option<SlotDrag> {
+    ctx.data(|d| d.get_temp::<SlotDrag>(slot_drag_id()))
+}
+
+pub(super) fn clear_slot_drag(ctx: &egui::Context) {
+    ctx.data_mut(|d| d.remove_temp::<SlotDrag>(slot_drag_id()));
+}
+
+/// Draw drag feedback and accept drops onto `(id, slot)` for inserts (`is_send = false`) or sends (`is_send = true`).
+pub(super) fn handle_slot_drop(app: &mut SoundApp, ui: &mut Ui, is_send: bool, id: TrackId, slot: usize, r: Rect) {
+    let Some(drag) = active_slot_drag(ui.ctx()) else { return };
+    if drag.is_send != is_send {
+        return;
+    }
+    let t = Tokens::current();
+    let (copy, released, primary_down, esc, ptr) = ui.input(|i| {
+        (
+            i.modifiers.command || i.modifiers.ctrl,
+            i.pointer.any_released(),
+            i.pointer.primary_down(),
+            i.key_pressed(egui::Key::Escape),
+            i.pointer.interact_pos().or_else(|| i.pointer.latest_pos()),
+        )
+    });
+    if esc {
+        clear_slot_drag(ui.ctx());
+        return;
+    }
+    // Draw a floating ghost pill near the cursor (once, from the source slot).
+    if drag.from_track == id && drag.from_slot == slot {
+        if let Some(p) = ptr {
+            let text = if copy { format!("+ Copy: {}", drag.label) } else { format!("Move: {}", drag.label) };
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("slot_drag_ghost"));
+            let painter = ui.ctx().layer_painter(layer);
+            let galley = painter.layout_no_wrap(text, bold(10.0), t.text);
+            let box_r = Rect::from_min_size(p + vec2(12.0, -10.0), galley.size() + vec2(10.0, 6.0));
+            let stroke_col = if copy { t.meter_green } else { t.accent };
+            painter.rect_filled(box_r, 3.0, Color32::from_rgba_unmultiplied(24, 26, 30, 235));
+            painter.rect_stroke(box_r, 3.0, Stroke::new(1.5, stroke_col), StrokeKind::Inside);
+            painter.galley(box_r.min + vec2(5.0, 3.0), galley, t.text);
+        }
+        // Highlight source slot subtly while dragging.
+        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.0, t.text_dim), StrokeKind::Inside);
+    }
+    let hovered = ptr.is_some_and(|p| r.contains(p));
+    let is_other = (drag.from_track, drag.from_slot) != (id, slot);
+    if hovered && is_other {
+        let col = if copy { t.meter_green } else { t.accent };
+        ui.painter().rect_stroke(r.expand(0.5), 2.0, Stroke::new(2.0, col), StrokeKind::Inside);
+        if released {
+            if !is_send {
+                app.capture_plugin_states();
+            }
+            let cmd = if is_send { "mix.send_move" } else { "mix.insert_move" };
+            let _ = app.run(
+                cmd,
+                json!({
+                    "track": drag.from_track.0,
+                    "from": drag.from_slot,
+                    "to_track": id.0,
+                    "to": slot,
+                    "copy": copy,
+                }),
+            );
+            clear_slot_drag(ui.ctx());
+            return;
+        }
+    }
+    if !primary_down && !released {
+        clear_slot_drag(ui.ctx());
+    }
+}
 
 /// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
 /// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
@@ -111,12 +207,18 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let t = Tokens::current();
     let id = track.id;
     let ins = track.mixer.inserts.get(slot).cloned().flatten();
-    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), Sense::click_and_drag());
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Insert {} for {}", (b'A' + slot as u8) as char, track.name))
     });
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
     let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
+    if resp.drag_started() && ins.is_some() {
+        begin_slot_drag(
+            ui.ctx(),
+            SlotDrag { is_send: false, from_track: id, from_slot: slot, label: name.to_string() },
+        );
+    }
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
@@ -125,6 +227,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
             used_slot(ui.painter(), r, faces, Mark::Dot, name, color, None);
         }
     }
+    handle_slot_drop(app, ui, false, id, slot, r);
     if ins.is_some() {
         crate::plugin_windows::slot_drawn(app, &resp);
     }
@@ -137,7 +240,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
-    let tip = format!("{name}: click to open or close · Shift-click to keep an extra window · {cmd}click to bypass · right-click to change");
+    let tip = format!(
+        "{name}: click to open · drag to reorder/move · Shift+drag to move across tracks · {cmd}drag to duplicate · {cmd}click to bypass · right-click to change"
+    );
     let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);

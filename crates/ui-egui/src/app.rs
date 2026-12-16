@@ -49,6 +49,9 @@ impl SoundApp {
             punch: None,
             recorder_failed: false,
             midi_inputs: None,
+            midi_out: soundcraft_playback::midi_out::MidiOutHub::new(),
+            midi_out_last_pos: 0,
+            midi_out_clock_accum: 0.0,
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
             midi_take_lost: 0,
@@ -68,6 +71,7 @@ impl SoundApp {
             panic_rev: 0,
             preset_dir: None,
             last_autosave: None,
+            last_auto_backup: None,
             dialogs: dialogs::Dialogs::default(),
             aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
@@ -146,6 +150,8 @@ impl SoundApp {
             imports: import::Imports::default(),
             #[cfg(any(unix, windows))]
             media: Default::default(),
+            control_surface: crate::control_surface::ControlSurfaceState::default(),
+            studio_tools: crate::studio_tools::StudioToolsState::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -215,6 +221,11 @@ impl SoundApp {
         if self.theme_applied != Some(light) || theme::is_light() != light {
             theme::apply(ctx, light);
             self.theme_applied = Some(light);
+            ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(if light { egui::SystemTheme::Light } else { egui::SystemTheme::Dark }));
+        }
+        let want_scale = self.extra.ui_scale.clamp(0.75, 2.0);
+        if (ctx.zoom_factor() - want_scale).abs() > 0.005 {
+            ctx.set_zoom_factor(want_scale);
         }
         // A logic-only tick while hidden gets no fresh events: `ctx.input` still says what the last
         // completed pass saw. Do not let that stale pointer/keyboard state keep writing automation
@@ -243,6 +254,8 @@ impl SoundApp {
             import::step(self, ctx);
             #[cfg(any(unix, windows))]
             crate::media_catalog::step(self, ctx);
+            crate::control_surface::step(self);
+            crate::studio_tools::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {
@@ -268,6 +281,7 @@ impl SoundApp {
         self.autosave_changes();
         self.write_automation();
         self.autosave();
+        self.auto_backup();
         self.service_midi(self.uptime);
         if self.recorder.is_none() && !self.recorder_failed && audio::wants_audio_input(self.engine.session()) {
             self.ensure_input();
@@ -409,6 +423,7 @@ impl SoundApp {
         video_window::show(self, &ctx);
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
+        crate::studio_tools::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);

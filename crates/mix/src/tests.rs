@@ -645,6 +645,36 @@ fn real_time_properties_reach_the_instrument() {
     assert_eq!(*heard.lock().unwrap(), vec![(72, 80)]);
 }
 
+#[test]
+fn midi_track_routes_directly_to_audio_track_insert_plugin() {
+    let mut s = Session::default();
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Rhythm L 100"));
+    s.track_mut(audio).unwrap().mixer.inserts[3] = Some(Insert::new("clap:test.ears"));
+    let midi = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("MIDI 1"));
+    {
+        let mt = s.track_mut(midi).unwrap();
+        mt.mixer.input_monitor = true;
+        mt.mixer.output = Route::Hardware(format!("PLUGIN:{}:3", audio.0));
+    }
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ears = Ears { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    eng.adopt(vec![PreparedInstance { track: audio, slot: 3, id: "clap:test.ears".into(), ch: 1, plugin: Box::new(ears) }]);
+    // Warm up block 0 (clears initial controller chase), then simulate Morningstar MC6MK2
+    // sending CC 10 and Program Change 4 while transport is stopped.
+    render_block(&mut eng, &s, 0);
+    heard.lock().unwrap().clear();
+    eng.midi = vec![
+        LiveMidi { offset: 8, port: 0, status: 0xB0, data1: 10, data2: 127 },
+        LiveMidi { offset: 16, port: 0, status: 0xC0, data1: 4, data2: 0 },
+    ];
+    render_block(&mut eng, &s, 0);
+    assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(8, [0xB0, 10, 127]), (16, [0xC0, 4, 0])]);
+    assert!(eng.meters[&midi].peak[0] > 0.5, "MIDI track meter should visibly pulse on incoming CC/PC");
+}
+
 fn render_block(eng: &mut MixEngine, s: &Session, pos: i64) -> f32 {
     let mut out = vec![vec![0.0f32; 512]; 2];
     eng.render(s, pos, 512, &mut out);
@@ -2544,4 +2574,218 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     eng.midi_lost = midi_port_bit(0);
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
+}
+
+#[test]
+fn midi_track_routed_to_bus_triggers_insert_plugin_on_aux_track() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut s = Session::default();
+    let bus = s.add_bus("FX Bus", ChannelFormat::Stereo);
+    let midi_id = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("MIDI"));
+    let aux_id = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Bus Track"));
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 });
+    let cid = s.new_clip_id();
+    let midi_tr = s.track_mut(midi_id).unwrap();
+    midi_tr.playlist_mut().unwrap().clips.push(Clip::midi(cid, "n", 0, 24_000, seq));
+    midi_tr.mixer.output = Route::Bus(bus);
+
+    let aux_tr = s.track_mut(aux_id).unwrap();
+    aux_tr.mixer.input = Route::Bus(bus);
+    aux_tr.mixer.output = Route::Main;
+    let mut ins = Insert::new("subtractive_synth");
+    ins.params.insert("level".into(), -6.0);
+    ins.params.insert("amp_release".into(), 20.0);
+    aux_tr.mixer.inserts[0] = Some(ins);
+
+    let out = render_range(&s, Range::new(0, 48_000), 512);
+    let peak = |r: std::ops::Range<usize>| out[0].get(r).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak(4_000..20_000) > 0.01, "bus insert plugin should sound when triggered by MIDI track");
+    assert!(peak(32_000..48_000) < 1e-4, "bus insert plugin should release cleanly at clip end");
+}
+
+#[test]
+fn live_midi_triggers_bus_insert_via_midi_track_or_direct_aux_monitoring() {
+    let mut s = Session::default();
+    let bus = s.add_bus("FX Bus", ChannelFormat::Stereo);
+    let midi_id = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("MIDI"));
+    let aux_id = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Bus Track"));
+    {
+        let midi_tr = s.track_mut(midi_id).unwrap();
+        midi_tr.mixer.output = Route::Bus(bus);
+        midi_tr.mixer.record_arm = true;
+    }
+    {
+        let aux_tr = s.track_mut(aux_id).unwrap();
+        aux_tr.mixer.input = Route::Bus(bus);
+        aux_tr.mixer.output = Route::Main;
+        let mut ins = Insert::new("subtractive_synth");
+        ins.params.insert("level".into(), -6.0);
+        ins.params.insert("amp_release".into(), 20.0);
+        aux_tr.mixer.inserts[0] = Some(ins);
+    }
+
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.monitor_only = true;
+    // Play a live note on the armed MIDI track while stopped.
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 110 });
+    let mut out = vec![vec![0.0; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    eng.midi.clear();
+    for _ in 0..8 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    let peak = out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak > 0.01, "live MIDI on a MIDI track routed to a bus should trigger the bus insert while stopped");
+
+    // Release the key and verify silence returns.
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x80, data1: 60, data2: 0 });
+    eng.render(&s, 0, 512, &mut out);
+    eng.midi.clear();
+    for _ in 0..20 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    let after = out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(after < 1e-4, "releasing the live key should silence the bus insert");
+
+    // Disarm the MIDI track and arm the Aux track directly: live MIDI should still trigger its insert.
+    s.track_mut(midi_id).unwrap().mixer.record_arm = false;
+    s.track_mut(aux_id).unwrap().mixer.input_monitor = true;
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 64, data2: 110 });
+    eng.render(&s, 0, 512, &mut out);
+    eng.midi.clear();
+    for _ in 0..8 {
+        eng.render(&s, 0, 512, &mut out);
+    }
+    let direct_peak = out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(direct_peak > 0.01, "live MIDI on an input-monitored bus track should trigger its insert directly");
+}
+
+#[test]
+fn midi_send_and_chained_busses_trigger_downstream_aux_inserts() {
+    use soundcraft_midi::{Note, Sequence};
+    use soundcraft_model::SendSlot;
+    let mut s = Session::default();
+    let bus1 = s.add_bus("Bus 1", ChannelFormat::Stereo);
+    let bus2 = s.add_bus("Bus 2", ChannelFormat::Stereo);
+    let midi_id = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("MIDI"));
+    let aux1_id = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Aux 1"));
+    let aux2_id = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Aux 2"));
+
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 67, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 });
+    let cid = s.new_clip_id();
+    {
+        let midi_tr = s.track_mut(midi_id).unwrap();
+        midi_tr.playlist_mut().unwrap().clips.push(Clip::midi(cid, "n", 0, 24_000, seq));
+        midi_tr.mixer.output = Route::Main;
+        midi_tr.mixer.sends[0] = Some(SendSlot::new(Route::Bus(bus1)));
+    }
+    {
+        let aux1 = s.track_mut(aux1_id).unwrap();
+        aux1.mixer.input = Route::Bus(bus1);
+        aux1.mixer.output = Route::Bus(bus2);
+    }
+    {
+        let aux2 = s.track_mut(aux2_id).unwrap();
+        aux2.mixer.input = Route::Bus(bus2);
+        aux2.mixer.output = Route::Main;
+        let mut ins = Insert::new("subtractive_synth");
+        ins.params.insert("level".into(), -6.0);
+        aux2.mixer.inserts[0] = Some(ins);
+    }
+
+    let out = render_range(&s, Range::new(0, 16_000), 512);
+    let peak = out[0].get(4_000..16_000).unwrap_or_default().iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(peak > 0.01, "MIDI sent to Bus 1 and chained through Aux 1 -> Bus 2 should trigger Aux 2's insert");
+}
+
+#[test]
+fn muting_midi_track_or_seeking_releases_notes_on_bus_insert() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut s = Session::default();
+    let bus = s.add_bus("FX Bus", ChannelFormat::Stereo);
+    let midi_id = s.add_track(TrackKind::Midi, ChannelFormat::Stereo, Some("MIDI"));
+    let aux_id = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Bus Track"));
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    let cid = s.new_clip_id();
+    {
+        let midi_tr = s.track_mut(midi_id).unwrap();
+        midi_tr.playlist_mut().unwrap().clips.push(Clip::midi(cid, "n", 0, 96_000, seq));
+        midi_tr.mixer.output = Route::Bus(bus);
+    }
+    {
+        let aux_tr = s.track_mut(aux_id).unwrap();
+        aux_tr.mixer.input = Route::Bus(bus);
+        aux_tr.mixer.output = Route::Main;
+        let mut ins = Insert::new("subtractive_synth");
+        ins.params.insert("level".into(), -6.0);
+        ins.params.insert("amp_release".into(), 20.0);
+        aux_tr.mixer.inserts[0] = Some(ins);
+    }
+
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..8 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    assert!(out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs())) > 0.01);
+
+    // Mute the MIDI track mid-note: the bus insert must receive note-off and go silent.
+    s.track_mut(midi_id).unwrap().mixer.mute = true;
+    for b in 8..32 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    assert!(out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs())) < 1e-4, "muting the MIDI track should release held notes on the bus insert");
+}
+
+#[test]
+fn bus_sidechain_keys_metal_gate_across_tracks() {
+    // Guitar DI track feeds a sidechain key bus; Guitar Amp track has constant signal through
+    // `metal_gate` keyed off that bus. When DI is muted, the amp gate closes; when DI plays, it opens.
+    let mut s = Session::default();
+    let bus = s.add_bus("DI Key", ChannelFormat::Stereo);
+    let di_id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("DI"));
+    let amp_id = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Amp"));
+
+    let src_di = SourceId(910);
+    let src_amp = SourceId(911);
+    s.pool.insert(src_di, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.6; 48_000]] })));
+    s.pool.insert(src_amp, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.4; 48_000]] })));
+
+    let c_di = s.new_clip_id();
+    let c_amp = s.new_clip_id();
+    {
+        let di = s.track_mut(di_id).unwrap();
+        di.playlist_mut().unwrap().clips.push(Clip::audio(c_di, "di", src_di, 0, 0, 48_000));
+        di.mixer.output = Route::Bus(bus);
+    }
+    {
+        let amp = s.track_mut(amp_id).unwrap();
+        amp.playlist_mut().unwrap().clips.push(Clip::audio(c_amp, "amp", src_amp, 0, 0, 48_000));
+        amp.mixer.output = Route::Main;
+        let mut gate = Insert::new("metal_gate");
+        gate.params.insert("thresh_db".into(), -25.0);
+        gate.params.insert("hold_ms".into(), 0.0);
+        gate.params.insert("release_ms".into(), 10.0);
+        gate.params.insert("sidechain".into(), 1.0);
+        amp.mixer.inserts[0] = Some(gate);
+    }
+    s.edit.values.insert(format!("sidechain.{}.0", amp_id.0), bus.0 as f64);
+
+    let mut eng = MixEngine::new(48_000.0, 256);
+    let mut out = vec![vec![0.0; 256]; 2];
+    for b in 0..8 {
+        eng.render(&s, b * 256, 256, &mut out);
+    }
+    let open_peak = out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(open_peak > 0.15, "gate should open from DI sidechain bus, got {open_peak}");
+
+    s.track_mut(di_id).unwrap().mixer.mute = true;
+    for b in 8..32 {
+        eng.render(&s, b * 256, 256, &mut out);
+    }
+    let closed_peak = out[0].iter().fold(0.0_f32, |p, x| p.max(x.abs()));
+    assert!(closed_peak < 0.01, "gate should close when DI sidechain bus goes silent, got {closed_peak}");
 }

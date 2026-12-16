@@ -32,6 +32,12 @@ pub struct AudioConfig {
     pub sample_rate: Option<u32>,
     /// Device buffer in frames.
     pub buffer_size: Option<u32>,
+    /// Manual recording placement offset in tenths of a millisecond (e.g. -25 = -2.5 ms).
+    pub recording_offset_tenths_ms: i32,
+    /// Optional external hardware MIDI output port name (e.g. amp modeler / hardware synth).
+    pub midi_out_port: Option<String>,
+    /// Send 24-PPQN MIDI Clock and Start/Stop transport messages to the connected MIDI output.
+    pub midi_clock_out: bool,
 }
 
 /// One device as the settings window lists it.
@@ -71,15 +77,33 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
     d.description().ok().map(|description| description.name().to_owned())
 }
 
-/// Describe one cpal device as [`DeviceInfo`], or return `None` when its name or supported configurations cannot be
-/// read. Only formats the playback path can convert are considered.
-fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Option<DeviceInfo> {
+/// Describe one cpal device as [`DeviceInfo`], or return `None` when its name cannot be read
+/// or (on non-ASIO systems) its supported configurations cannot be read. On ASIO, an already-open
+/// single-instance driver can reject a second configuration probe; keep it listed with standard
+/// rates so the dropdown still shows the driver.
+fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool, is_asio: bool) -> Option<DeviceInfo> {
     let name = device_name(d)?;
     let ranges: Vec<cpal::SupportedStreamConfigRange> = if output {
-        d.supported_output_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
+        d.supported_output_configs().ok().map(Iterator::collect)
     } else {
-        d.supported_input_configs().ok()?.filter(|c| format_rank(c.sample_format()).is_some()).collect()
-    };
+        d.supported_input_configs().ok().map(Iterator::collect)
+    }
+    .map(|r: Vec<_>| r.into_iter().filter(|c| format_rank(c.sample_format()).is_some()).collect())
+    .unwrap_or_default();
+    if ranges.is_empty() && !is_asio {
+        return None;
+    }
+    let is_default = default_name == Some(name.as_str());
+    if ranges.is_empty() {
+        return Some(DeviceInfo {
+            name,
+            is_default,
+            max_channels: 0,
+            sample_rates: STANDARD_RATES.to_vec(),
+            buffer_min: None,
+            buffer_max: None,
+        });
+    }
     let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();
     let (mut buffer_min, mut buffer_max) = (None::<u32>, None::<u32>);
@@ -89,7 +113,7 @@ fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool) -> Optio
             buffer_max = Some(buffer_max.map_or(*max, |m| m.max(*max)));
         }
     }
-    Some(DeviceInfo { is_default: default_name == Some(name.as_str()), name, max_channels, sample_rates, buffer_min, buffer_max })
+    Some(DeviceInfo { is_default, name, max_channels, sample_rates, buffer_min, buffer_max })
 }
 
 /// Every audio system on this machine with its devices. Enumerating can take a moment (some
@@ -100,10 +124,37 @@ pub fn audio_systems() -> Vec<AudioSystem> {
         .into_iter()
         .filter_map(|id| {
             let host = cpal::host_from_id(id).ok()?;
+            let is_asio = id.name().eq_ignore_ascii_case("ASIO");
             let def_out = host.default_output_device().as_ref().and_then(device_name);
             let def_in = host.default_input_device().as_ref().and_then(device_name);
-            let outputs = host.output_devices().map(|ds| ds.filter_map(|d| describe(&d, def_out.as_deref(), true)).collect()).unwrap_or_default();
-            let inputs = host.input_devices().map(|ds| ds.filter_map(|d| describe(&d, def_in.as_deref(), false)).collect()).unwrap_or_default();
+            let mut outputs: Vec<DeviceInfo> =
+                host.output_devices().map(|ds| ds.filter_map(|d| describe(&d, def_out.as_deref(), true, is_asio)).collect()).unwrap_or_default();
+            let mut inputs: Vec<DeviceInfo> =
+                host.input_devices().map(|ds| ds.filter_map(|d| describe(&d, def_in.as_deref(), false, is_asio)).collect()).unwrap_or_default();
+            if is_asio && (outputs.is_empty() || inputs.is_empty()) {
+                let fallback: Vec<DeviceInfo> = host
+                    .devices()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|d| {
+                        let name = device_name(&d)?;
+                        Some(DeviceInfo {
+                            is_default: def_out.as_deref() == Some(name.as_str()) || def_in.as_deref() == Some(name.as_str()),
+                            name,
+                            max_channels: 0,
+                            sample_rates: STANDARD_RATES.to_vec(),
+                            buffer_min: None,
+                            buffer_max: None,
+                        })
+                    })
+                    .collect();
+                if outputs.is_empty() {
+                    outputs = fallback.clone();
+                }
+                if inputs.is_empty() {
+                    inputs = fallback;
+                }
+            }
             Some(AudioSystem { name: id.name().to_string(), is_default: id == default_id, outputs, inputs })
         })
         .collect()
@@ -303,6 +354,7 @@ mod tests {
             input: None,
             sample_rate: Some(48_000),
             buffer_size: Some(256),
+            ..AudioConfig::default()
         };
         let s = serde_json::to_string(&c).unwrap();
         assert_eq!(serde_json::from_str::<AudioConfig>(&s).unwrap(), c);
@@ -405,5 +457,20 @@ mod tests {
         // Every listed system has a name; on a machine without audio the lists are just empty.
         assert!(systems.iter().all(|s| !s.name.is_empty()));
         assert!(systems.iter().filter(|s| s.is_default).count() <= 1);
+    }
+
+    #[test]
+    fn asio_fallback_device_info_preserves_standard_rates_and_buffers() {
+        let d = DeviceInfo {
+            name: "STUDIO Series ASIO Driver".into(),
+            is_default: true,
+            max_channels: 0,
+            sample_rates: STANDARD_RATES.to_vec(),
+            buffer_min: None,
+            buffer_max: None,
+        };
+        assert!(d.is_default);
+        assert_eq!(d.sample_rates, STANDARD_RATES);
+        assert_eq!(d.buffer_sizes(), STANDARD_BUFFERS);
     }
 }

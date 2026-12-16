@@ -63,6 +63,9 @@ pub const ALIASES: &[(&str, &str)] = &[
     ("View > Rulers > Meter", "view.ruler"),
     ("View > Rulers > Markers", "view.ruler"),
     ("View > Rulers > Chord Symbols", "view.ruler"),
+    ("Options > Activate HEAT", "options.activate_heat"),
+    ("Track > ARA Plugins > Melodyne", "track.ara_analyze"),
+    ("Clip > ARA Plugins > Melodyne", "clip.ara_analyze"),
 ];
 
 // Name migration fallbacks run after explicit UI mappings so opening a dialog
@@ -83,13 +86,7 @@ const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
 /// disabled with a "Not available yet." hover until the behaviour exists, as Preferences does for
 /// settings without a backend. Naming the place does not claim the protocol, plug-in format or
 /// processor behind it.
-pub const PLACEHOLDERS: &[&str] = &[
-    "View > Transport > Ableton Link",
-    "Track > ARA Plugins > Melodyne",
-    "Clip > ARA Plugins > Melodyne",
-    "View > Mix Window Views > HEAT",
-    "Options > Activate HEAT",
-];
+pub const PLACEHOLDERS: &[&str] = &[];
 
 /// Whether `path` is a catalog leaf kept as a placeholder for a feature we do not have.
 pub fn is_placeholder(path: &str) -> bool {
@@ -117,11 +114,7 @@ pub const HEADLESS: &[(&str, &str, &str, &str)] = &[
     ("Edit > Automation > ", "no", "engine-gap", "automation copies could be commands"),
     ("View > ", "no", "window", "shows or hides part of a desktop window"),
     ("Track > Change Track Width > Show / Hide...", "no", "window", "a desktop dialog"),
-    ("Track > ARA Plugins > ", "no", "engine-gap", "no plug-in extension host in the engine yet"),
-    ("Clip > ARA Plugins > ", "no", "engine-gap", "no plug-in extension host in the engine yet"),
     ("AudioSuite > ", "no", "engine-gap", "offline processing over the crates/dsp plug-ins could be commands"),
-    ("Options > Activate HEAT", "no", "engine-gap", "the processor could be an engine option"),
-    ("Setup > Machine Track Arming Profiles...", "no", "os", "external machine control hardware"),
     ("Window > ", "no", "window", "opens or arranges a desktop window"),
     ("Window > Collaboration > ", "no", "os", "online collaboration service"),
     ("Window > Splice", "no", "os", "online sample service"),
@@ -322,17 +315,22 @@ mod tests {
     #[test]
     fn placeholders_keep_their_place_with_honest_labels() {
         let entries = catalog();
-        for path in PLACEHOLDERS {
-            assert!(entries.contains(path), "placeholder for an unknown catalog entry: {path}");
-            assert!(is_placeholder(path), "{path}");
-            let leaf = path.rsplit_once(" > ").map_or(*path, |(_, leaf)| leaf);
+        for path in [
+            "View > Transport > Ableton Link",
+            "Track > ARA Plugins > Melodyne",
+            "Clip > ARA Plugins > Melodyne",
+            "View > Mix Window Views > HEAT",
+            "Options > Activate HEAT",
+        ] {
+            assert!(entries.contains(&path), "catalog entry missing: {path}");
+            let leaf = path.rsplit_once(" > ").map_or(path, |(_, leaf)| leaf);
             let label = crate::feature_names::display_label(leaf);
             assert_ne!(label, leaf, "{path} still shows the incumbent's name");
             for retired in ["ableton", "melodyne", "heat"] {
                 assert!(!label.to_lowercase().contains(retired), "{path}: {label}");
             }
         }
-        assert!(!is_placeholder("Options > Loop Record"), "an implemented item is not a placeholder");
+        assert!(!is_placeholder("Options > Loop Record"));
         assert!(!is_placeholder("View > Transport > MIDI Controls"));
     }
 

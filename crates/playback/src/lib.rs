@@ -29,7 +29,9 @@ pub fn loops(range: Range) -> bool {
 }
 
 pub mod devices;
+pub mod mcu;
 pub mod midi;
+pub mod midi_out;
 pub mod record;
 
 pub use devices::AudioConfig;
@@ -226,6 +228,9 @@ pub struct Player {
     _stream: Option<cpal::Stream>,
     #[cfg(target_arch = "wasm32")]
     _stream: Option<cpal::Stream>,
+    /// The cpal output device handle, retained so single-instance ASIO drivers can open an input
+    /// stream on the same loaded driver without re-enumerating (`DriverAlreadyExists`).
+    output_device: Option<cpal::Device>,
     pub device_name: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
@@ -254,6 +259,11 @@ impl Player {
         // Hand the initial session's third-party plugins over.
         p.update_session(session);
         p
+    }
+
+    /// The opened cpal output device, when not running on the silent clock.
+    pub fn output_device(&self) -> Option<&cpal::Device> {
+        self.output_device.as_ref()
     }
 
     /// What stopped the audio output, once: a bug in the engine, or the device went away or
@@ -352,6 +362,7 @@ impl Player {
                             tx,
                             side: new_side(grx),
                             _stream: Some(stream),
+                            output_device: Some(device),
                             device_name: name,
                             device_rate: rate,
                             device_channels: config.channels,
@@ -431,6 +442,7 @@ impl Player {
             tx,
             side,
             _stream: None,
+            output_device: None,
             device_name: "No audio device (silent)".into(),
             device_rate: rate,
             device_channels: 0,
@@ -456,6 +468,7 @@ impl Player {
             tx,
             side,
             _stream: None,
+            output_device: None,
             device_name: "No audio device".into(),
             device_rate: session.sample_rate.hz(),
             device_channels: 0,

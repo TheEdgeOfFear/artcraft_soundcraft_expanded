@@ -83,14 +83,14 @@ use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, 
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
-use midi::sync_sample;
+use midi::{MidiBuffer, sync_sample};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
 };
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use routing::solo_mutes;
-use routing::{any_solo, processing_order, structure_fingerprint};
+use routing::{any_solo, insert_sidechain_bus, parse_plugin_midi_route, processing_order, structure_fingerprint, track_has_plugin_midi, track_has_sidechain};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
 pub use stream::{
@@ -127,6 +127,8 @@ pub struct MixEngine {
     max_block: usize,
     strips: HashMap<TrackId, Strip>,
     busses: HashMap<BusId, BusBuf>,
+    /// Pre-allocated direct MIDI buffers for MIDI tracks routed straight to insert plugins (`PLUGIN:<track>:<slot>`).
+    plugin_midi: HashMap<(TrackId, usize), MidiBuffer>,
     main: Vec<Vec<f32>>,
     main_fmt: ChannelFormat,
     pub meters: HashMap<TrackId, StripMeter>,
@@ -176,6 +178,10 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
+    /// Realtime binaural headphone renderer (active when `monitor.binaural` is enabled).
+    binaural: soundcraft_dsp::binaural::BinauralRenderer,
+    binaural_fmt: Option<ChannelFormat>,
+    binaural_hrtf_gen: u64,
 }
 
 impl MixEngine {
@@ -186,6 +192,7 @@ impl MixEngine {
             max_block,
             strips: HashMap::new(),
             busses: HashMap::new(),
+            plugin_midi: HashMap::new(),
             main: vec![vec![0.0; max_block]; MAIN_CHANNELS],
             main_fmt: ChannelFormat::Stereo,
             meters: HashMap::new(),
@@ -210,6 +217,13 @@ impl MixEngine {
             adopt: HashMap::new(),
             retired: Vec::new(),
             work: Vec::new(),
+            binaural: soundcraft_dsp::binaural::BinauralRenderer::new(if sample_rate.is_finite() && sample_rate > 0.0 {
+                sample_rate
+            } else {
+                48_000.0
+            }),
+            binaural_fmt: None,
+            binaural_hrtf_gen: 0,
         }
     }
 
@@ -274,6 +288,7 @@ impl MixEngine {
     pub fn reset(&mut self) {
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
+                p.plugin.all_notes_off();
                 p.plugin.reset();
                 if p.failed && !p.retried {
                     p.failed = false;
@@ -303,6 +318,7 @@ impl MixEngine {
         // play, stop and locate.
         self.meters.values_mut().for_each(StripMeter::reset_levels);
         self.main_meter.reset_levels();
+        self.binaural.reset();
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
@@ -380,6 +396,9 @@ impl MixEngine {
                     }
                     _ => {}
                 }
+                if let Some(p) = slot.as_mut() {
+                    p.sidechain_bus = insert_sidechain_bus(s, t.id, idx);
+                }
             }
             let want = t.instrument.as_ref();
             let ich = ch.max(2);
@@ -405,13 +424,25 @@ impl MixEngine {
         }
         for b in &s.busses {
             let n = b.format.channels().clamp(1, MAX_CHANNELS);
-            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new(), age: send_automation::SignalAge::Empty });
+            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf {
+                fmt: b.format,
+                buf: Vec::new(),
+                midi: MidiBuffer::new(),
+                age: send_automation::SignalAge::Empty,
+            });
             bus.fmt = b.format;
             if bus.buf.len() != n {
                 bus.buf = vec![vec![0.0; mb]; n];
             }
         }
         self.busses.retain(|id, _| s.bus(*id).is_some());
+        for t in &s.tracks {
+            if let Some(target) = parse_plugin_midi_route(&t.mixer.output) {
+                self.plugin_midi.entry(target).or_insert_with(MidiBuffer::new);
+            }
+        }
+        self.plugin_midi
+            .retain(|target, _| s.tracks.iter().any(|t| parse_plugin_midi_route(&t.mixer.output) == Some(*target)));
     }
 
     /// Re-syncs plugin instances and the routing order when the session's structure changed
@@ -437,7 +468,9 @@ impl MixEngine {
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
-            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t)) else { continue };
+            let Some(t) = s.tracks.get(i).filter(|t| is_live(t) && !is_aux(t) && !track_has_sidechain(s, t) && !track_has_plugin_midi(s, t)) else {
+                continue;
+            };
             if let Some(st) = self.strips.remove(&t.id) {
                 work.push((i, st));
             }
@@ -448,13 +481,15 @@ impl MixEngine {
             }
         }
         let busses = std::mem::take(&mut self.busses);
+        let plugin_midi = std::mem::take(&mut self.plugin_midi);
         let live_in = self.live_input();
         run_strips(&mut work, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
-                process_strip(s, t, st, &busses, &live_in, blk);
+                process_strip(s, t, st, &busses, &plugin_midi, &live_in, blk);
             }
         });
         self.busses = busses;
+        self.plugin_midi = plugin_midi;
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
         // or the first block (and a one-block bounce probe) still sees zero.
@@ -490,6 +525,9 @@ impl MixEngine {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
                     }
+                    for p in st.plugins.iter_mut().flatten() {
+                        p.plugin.all_notes_off();
+                    }
                     st.held.clear();
                     st.chase = true;
                     st.live.clear();
@@ -501,9 +539,13 @@ impl MixEngine {
         self.ensure_synced(s);
         for b in self.busses.values_mut() {
             b.age = send_automation::SignalAge::Empty;
+            b.midi.clear();
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
+        }
+        for m in self.plugin_midi.values_mut() {
+            m.clear();
         }
         for c in &mut self.main {
             c.iter_mut().take(frames).for_each(|x| *x = 0.0);
@@ -515,7 +557,7 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         if pdc {
-            for t in s.tracks.iter().filter(|t| is_aux(t) && !t.inactive) {
+            for t in s.tracks.iter().filter(|t| (is_aux(t) || track_has_sidechain(s, t) || track_has_plugin_midi(s, t)) && !t.inactive) {
                 if let Some(st) = self.strips.get_mut(&t.id) {
                     note_insert_latency(t, st, pos);
                 }
@@ -533,8 +575,16 @@ impl MixEngine {
             }
         }
         let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
-        let lmax_a =
-            if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_a = if pdc {
+            self.strips
+                .iter()
+                .filter(|(id, _)| s.track(**id).is_some_and(|t| is_aux(t) || track_has_sidechain(s, t)))
+                .map(|(_, st)| st.latency)
+                .max()
+                .unwrap_or(0)
+        } else {
+            0
+        };
         self.track_latency = lmax_t;
         self.latency = lmax_t + lmax_a + lmax_m;
         // An aux that returns onto a bus delays it by the slowest aux return, so the tracks routed
@@ -585,13 +635,18 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
-        for t in order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| is_live(t)).filter(|t| is_aux(t)) {
+        for t in order
+            .iter()
+            .filter_map(|&i| s.tracks.get(i))
+            .filter(|t| is_live(t))
+            .filter(|t| is_aux(t) || track_has_sidechain(s, t) || track_has_plugin_midi(s, t))
+        {
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
             let live_in = self.live_input();
-            process_strip(s, t, &mut st, &self.busses, &live_in, blk);
+            process_strip(s, t, &mut st, &self.busses, &self.plugin_midi, &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
@@ -622,6 +677,13 @@ impl MixEngine {
                     {
                         apply_params(slot, ins, t, i, pos);
                         slot.plugin.set_transport(&transport);
+                        if let Some(direct) = self.plugin_midi.get(&(t.id, i))
+                            && !direct.is_empty()
+                        {
+                            direct.deliver(slot.plugin.as_mut());
+                        }
+                        let sc = slot.sidechain_bus.and_then(|bid| self.busses.get(&bid)).map(|b| b.buf.as_slice());
+                        slot.plugin.set_sidechain(sc, frames);
                         slot.plugin.process(&mut strip.buf, frames);
                         if contain_failure(slot, &mut strip.buf, frames) {
                             strip.failures.record(i);
@@ -646,6 +708,42 @@ impl MixEngine {
         // start of the same beat would repeat every block as a buzz.
         if self.metronome && !self.monitor_only && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording) {
             click::render(s, pos, frames, &mut self.main);
+        }
+        // Binaural headphone monitoring fold-down (realtime monitoring when `monitor.binaural` is enabled).
+        if !self.offline && s.edit.flag("monitor.binaural") && out.len() >= 2 && self.main.len() >= 2 {
+            let hrtf_gen = soundcraft_dsp::binaural::global_hrtf_generation();
+            if hrtf_gen != self.binaural_hrtf_gen
+                && let Some(hrtf) = soundcraft_dsp::binaural::try_global_hrtf()
+            {
+                self.binaural.set_custom_hrtf(hrtf);
+                self.binaural_hrtf_gen = hrtf_gen;
+            }
+            if self.binaural_fmt != Some(self.main_fmt) {
+                let mut layout = [SpeakerPos::default(); MAX_CHANNELS];
+                let sp = self.main_fmt.speakers();
+                let n = if sp.is_empty() {
+                    layout[0] = SpeakerPos { az: -30.0, el: 0.0, lfe: false };
+                    layout[1] = SpeakerPos { az: 30.0, el: 0.0, lfe: false };
+                    2
+                } else {
+                    let count = sp.len().min(MAX_CHANNELS);
+                    for (dst, src) in layout.iter_mut().zip(sp.iter()).take(count) {
+                        *dst = SpeakerPos { az: src.azimuth(), el: src.elevation(), lfe: src.is_lfe() };
+                    }
+                    count
+                };
+                self.binaural.configure(&layout[..n]);
+                self.binaural_fmt = Some(self.main_fmt);
+            }
+            let (left_slice, right_rest) = out.split_at_mut(1);
+            if let (Some(l), Some(r)) = (left_slice.first_mut(), right_rest.first_mut()) {
+                self.binaural.render(&self.main, frames, l, r);
+            }
+            for extra in out.iter_mut().skip(2) {
+                extra.iter_mut().take(frames).for_each(|x| *x = 0.0);
+            }
+            self.main_meter.measure(&self.main, frames, 0.0);
+            return;
         }
         // Output: min(out.len(), main channels) channels; any further output channels are silent.
         for (c, o) in out.iter_mut().enumerate() {
@@ -687,20 +785,27 @@ impl MixEngine {
     /// Send, meter and pan a processed strip into the busses / main mix.
     fn route_strip(&mut self, t: &Track, strip: &mut Strip, pos: Samples, frames: usize) {
         let m = self.meters.entry(t.id).or_default();
-        m.measure(&strip.buf, frames, strip.gr);
+        if t.kind == TrackKind::Midi {
+            m.measure_midi(strip.midi_buf.activity_level());
+        } else {
+            m.measure(&strip.buf, frames, strip.gr);
+        }
         m.plugin_failures = strip.failures;
         let src_fmt = strip_format(t, strip.buf.len());
         let law = self.pan_law;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
+            let Route::Bus(b) = &snd.target else { continue };
+            let Some(dst) = self.busses.get_mut(b) else { continue };
+            if !strip.midi_buf.is_empty() && !snd.mute {
+                dst.midi.extend_from(&strip.midi_buf);
+            }
             if strip.muted {
                 continue;
             }
             let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
             let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
             let clock = age.clock(pos);
-            let Route::Bus(b) = &snd.target else { continue };
-            let Some(dst) = self.busses.get_mut(b) else { continue };
             let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
             let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
             if mute.is_none() && snd.mute {
@@ -747,11 +852,24 @@ impl MixEngine {
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => match self.busses.get_mut(b) {
                 Some(d) => {
+                    if !strip.midi_buf.is_empty() {
+                        d.midi.extend_from(&strip.midi_buf);
+                    }
                     d.age.include(strip.send_post_age.delayed(strip.out_extra.len));
                     (&mut d.buf, d.fmt)
                 }
                 None => return,
             },
+            Route::Hardware(_) => {
+                if !strip.midi_buf.is_empty()
+                    && !strip.muted
+                    && let Some(target) = parse_plugin_midi_route(&t.mixer.output)
+                    && let Some(dst_midi) = self.plugin_midi.get_mut(&target)
+                {
+                    dst_midi.extend_from(&strip.midi_buf);
+                }
+                return;
+            }
             _ => return,
         };
         let mut start = 0;

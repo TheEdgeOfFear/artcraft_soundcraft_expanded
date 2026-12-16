@@ -19,7 +19,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.mix", "Mix", "Window > Mix", Some("Cmd+=")),
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
-    ("window.mix_separate", "Mix in Separate Window", "", None),
+    ("window.mix_separate", "Mix in Separate Window", "", Some("Cmd+Shift+=")),
+    ("window.studio_utilities", "Studio Utilities", "Window > Studio Utilities", None),
+    ("window.batch_bounce", "Batch Stem Bounce…", "Window > Batch Stem Bounce…", None),
     ("window.transport", "Transport", "Window > Transport", Some("Cmd+1")),
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
@@ -89,6 +91,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.preference", "Preference Value", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -119,7 +122,9 @@ fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
             "Minimal",
             "Mic Preamps",
             "Instruments",
+            "HEAT",
             "Object",
+            "Delay Compensation",
         ]
         .into_iter()
         .map(|sec| {
@@ -188,6 +193,21 @@ const DIALOG_COMMANDS: &[&str] = &[
     "clip.auto_rename",
     "clip.rename",
     "clip.loop",
+    "setup.disk_allocation",
+    "setup.peripherals",
+    "setup.machine_track_arming",
+    "setup.video_sync_offset",
+    "setup.external_timecode_offset",
+    "setup.current_timecode",
+    "setup.current_feet_frames",
+    "setup.transcription_settings",
+    "setup.midi_studio",
+    "setup.midi_beat_clock",
+    "setup.midi_input_filter",
+    "setup.click_countoff",
+    "event.add_key_change",
+    "event.identify_beat",
+    "event.renumber_bars",
 ];
 
 /// Shared menu hierarchy for egui and native desktop hosts.
@@ -353,6 +373,39 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                         });
                     });
                 }
+                ui.separator();
+                if ui
+                    .small_button(crate::localization::text("Audio / ASIO"))
+                    .on_hover_text(crate::localization::text("Open Playback Engine to select ASIO/WASAPI audio & MIDI devices"))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.playback_engine", &json!({}));
+                }
+                if ui
+                    .small_button(crate::localization::text("Studio Tools"))
+                    .on_hover_text(crate::localization::text(
+                        "Track Manager, FX Chains, Sample Browser, Lyrics/Speech, Signal Probe, Binaural & Stem Separator",
+                    ))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.studio_utilities", &json!({}));
+                }
+                if ui
+                    .small_button(crate::localization::text("Batch Bounce"))
+                    .on_hover_text(crate::localization::text("Open Batch Stem & Multi-Mix Bounce Queue"))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.batch_bounce", &json!({}));
+                }
+                let undock_label =
+                    if app.ui.mix_separate { crate::localization::text("Dock Mix") } else { crate::localization::text("Undock Mix") };
+                if ui
+                    .small_button(undock_label)
+                    .on_hover_text(crate::localization::text("Open Mix in its own window for a second monitor (Ctrl+Shift+=)"))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.mix_separate", &json!({"value": !app.ui.mix_separate}));
+                }
                 let title = format!(
                     "{}{}  —  {}",
                     app.engine.session().name,
@@ -377,15 +430,29 @@ fn scrolling<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
     egui::ScrollArea::vertical().max_height(max_h).show(ui, add).inner
 }
 
-/// Track › Instrument: the instrument picker for the selected instrument track (#374).
+/// Track › Instrument: the instrument picker for the selected instrument track (#374), or quick
+/// creation of a new Instrument or MIDI track when none is selected.
 fn instrument_menu(app: &mut SoundApp, ui: &mut egui::Ui) {
     match instrument_track(app.engine.session()) {
         Some(id) => {
             ui.menu_button(crate::localization::text("Instrument"), |ui| crate::mix_window::instrument_menu(app, ui, id));
         }
         None => {
-            ui.add_enabled(false, egui::Button::new(crate::localization::text("Instrument")))
-                .on_disabled_hover_text(crate::localization::text("Select an instrument track"));
+            ui.menu_button(crate::localization::text("Instrument"), |ui| {
+                if ui.button(crate::localization::text("New Instrument Track")).clicked() {
+                    let _ = app.run("track.new", json!({"count": 1, "kind": "instrument", "format": "Stereo", "timebase": "ticks", "name": "Inst"}));
+                    ui.close();
+                }
+                if ui.button(crate::localization::text("New MIDI Track")).clicked() {
+                    let _ = app.run("track.new", json!({"count": 1, "kind": "midi", "timebase": "ticks", "name": "MIDI"}));
+                    ui.close();
+                }
+                ui.separator();
+                if ui.button(crate::localization::text("New Tracks...")).clicked() {
+                    let _ = app.dialogs.open_for_command(&app.engine, "track.new");
+                    ui.close();
+                }
+            });
         }
     }
 }
@@ -471,6 +538,8 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.activate_heat") => e.flag("options.analog_saturation"),
+        Some("view.transport_ableton_link") => e.flag("view.transport.ableton_link"),
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
@@ -517,7 +586,9 @@ fn mix_section_id(label: &str) -> &'static str {
         "Minimal" => "minimal",
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
+        "HEAT" => "heat",
         "Object" => "object",
+        "Delay Compensation" => "delay_comp",
         _ => "",
     }
 }
@@ -641,6 +712,27 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);
         return;
     }
+    if matches!(id, "event.insert_time" | "event.cut_time" | "event.move_song_start") {
+        app.ui.show_time_ops = true;
+        return;
+    }
+    if matches!(id, "event.tempo_linear" | "event.tempo_parabolic" | "event.tempo_scurve" | "event.tempo_stretch") {
+        app.ui.show_tempo_ops = true;
+        return;
+    }
+    if matches!(
+        id,
+        "event.change_velocity"
+            | "event.change_duration"
+            | "event.select_split_notes"
+            | "event.input_quantize"
+            | "event.step_input"
+            | "event.restore_performance"
+            | "event.flatten_performance"
+    ) {
+        app.ui.show_midi_ops = true;
+        return;
+    }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
         return;
     }
@@ -737,6 +829,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.focus_mix = app.ui.mix_separate;
             v
         }
+        "window.studio_utilities" => toggle(&mut app.studio_tools.show_utilities),
+        "window.batch_bounce" => toggle(&mut app.studio_tools.show_batch_bounce),
         "window.edit" => {
             app.ui.window = MainWindow::Edit;
             json!({"window": "edit"})
@@ -856,8 +950,24 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
             match sec {
                 "all" => {
-                    app.ui.mix_views =
-                        ["inserts_ae", "inserts_fj", "sends_ae", "sends_fj", "io", "comments", "color"].iter().map(ToString::to_string).collect()
+                    app.ui.mix_views = [
+                        "mic_preamps",
+                        "instruments",
+                        "heat",
+                        "inserts_ae",
+                        "inserts_fj",
+                        "sends_ae",
+                        "sends_fj",
+                        "eq_curve",
+                        "io",
+                        "object",
+                        "delay_comp",
+                        "comments",
+                        "color",
+                    ]
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect()
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
@@ -931,6 +1041,23 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.sends_default = level;
             json!({"level": level.id()})
+        }
+        "ui.preference" => {
+            if let Some(key) = p.get("key").and_then(Value::as_str) {
+                if let Some(val) = p.get("value") {
+                    let s = match val {
+                        Value::String(s) => s.clone(),
+                        Value::Bool(b) => b.to_string(),
+                        Value::Number(n) => n.to_string(),
+                        other => return Some(Err(format!("preference value must be string, bool or number, not {other}"))),
+                    };
+                    app.ui.prefs_values.set_str(key, &s);
+                    crate::preferences::sync_live_preference(app, key, &s);
+                }
+                json!({"key": key, "value": app.ui.prefs_values.get_opt(key)})
+            } else {
+                json!({"values": app.ui.prefs_values})
+            }
         }
         "ui.set" => match serde_json::to_value(&app.ui) {
             Ok(mut cur) => {
@@ -1148,7 +1275,7 @@ mod tests {
         let a = first.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         let b = second.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         assert!(std::ptr::eq(a, b));
-        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 14);
+        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 16);
     }
 
     #[test]
@@ -1232,7 +1359,7 @@ mod tests {
         for (path, expected) in [
             ("AudioSuite > Pitch Shift > Vari-Fi", "Speed Ramp"),
             ("AudioSuite > Harmonic > Lo-Fi", "Bit Crusher"),
-            ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
+            ("Track > ARA Plugins > Melodyne", "Audio Analysis"),
             ("Options > Activate HEAT", "Activate Analog Saturation"),
         ] {
             assert_eq!(display_menu_label(path, path.rsplit(" > ").next().unwrap()), expected);
@@ -1329,8 +1456,7 @@ mod tests {
         assert_eq!(soundcraft_engine::feature_names::display_label("A future descriptive feature"), "A future descriptive feature");
     }
 
-    /// A placeholder keeps the incumbent's catalog place with an honest label, and is never
-    /// interactive: `item_state` refuses it however enabled its command would be.
+    /// Activated menu items keep honest, non-trademarked labels and are interactive.
     #[test]
     fn feature_placeholders_stay_disabled_with_honest_labels() {
         fn leaf<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a MenuNode> {
@@ -1348,19 +1474,17 @@ mod tests {
         let tree = tree();
         for (path, label) in [
             ("View > Transport > Ableton Link", "Tempo Sync"),
-            ("Track > ARA Plugins > Melodyne", "No ARA plug-ins"),
-            ("Clip > ARA Plugins > Melodyne", "No ARA plug-ins"),
+            ("Track > ARA Plugins > Melodyne", "Audio Analysis"),
+            ("Clip > ARA Plugins > Melodyne", "Audio Analysis"),
             ("View > Mix Window Views > HEAT", "Analog Saturation"),
             ("Options > Activate HEAT", "Activate Analog Saturation"),
         ] {
-            assert!(catalog::is_placeholder(path), "{path} is not listed as a placeholder");
-            let node = leaf(&tree, path).unwrap_or_else(|| panic!("placeholder missing from the menu: {path}"));
+            assert!(!catalog::is_placeholder(path), "{path} should no longer be a placeholder");
+            let node = leaf(&tree, path).unwrap_or_else(|| panic!("menu item missing: {path}"));
             assert_eq!(node.label, label, "{path}");
             let id = command_for_path(path, &ui_aliases());
-            assert!(!item_state(&app, path, id.as_deref()).0, "{path} must stay disabled");
+            assert!(item_state(&app, path, id.as_deref()).0, "{path} should be enabled");
         }
-        // The flag command behind Tempo Sync is still registered (ids stay), only its menu item is a
-        // placeholder: nothing claims a synchronization protocol we do not implement.
         assert!(soundcraft_engine::find_command("view.transport_ableton_link").is_some());
     }
 

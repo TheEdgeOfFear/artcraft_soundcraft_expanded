@@ -108,7 +108,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             insert_params
         ),
-        cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
+        cmd!(
+            "mix.insert_move",
+            "Move Insert",
+            [],
+            None,
+            "{track?, from, to, to_track?, copy?: false}",
+            has_selection,
+            insert_move
+        ),
         cmd!(
             "mix.send",
             "Assign Send",
@@ -128,6 +136,15 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({}))
         }),
         cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
+        cmd!(
+            "mix.send_move",
+            "Move Send",
+            [],
+            None,
+            "{track?, from, to, to_track?, copy?: false}",
+            has_selection,
+            send_move
+        ),
         cmd!("mix.new_bus", "New Bus", [], None, "{name, format?: stereo}", always, |e, p| {
             let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("mix.new_bus", "`name` required"))?.to_string();
             let fmt = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id).unwrap_or(soundcraft_model::ChannelFormat::Stereo);
@@ -479,13 +496,106 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
-    let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
+    let from_track = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
+    let to_track = p.get("to_track").and_then(Value::as_u64).map(TrackId).unwrap_or(from_track);
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
     let to = slot_of(p, "to", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`to` slot"))?;
-    if let Some(tr) = e.session_mut().track_mut(t) {
-        tr.mixer.inserts.swap(from, to);
+    let copy = bool_or(p, "copy", false);
+    if from_track == to_track && from == to {
+        return Ok(json!({}));
     }
-    Ok(json!({}))
+    let s = e.session_mut();
+    let from_sc_key = format!("sidechain.{}.{from}", from_track.0);
+    let to_sc_key = format!("sidechain.{}.{to}", to_track.0);
+    if copy {
+        let cloned = s.track(from_track).and_then(|tr| tr.mixer.inserts.get(from)).cloned().flatten();
+        let sc = s.edit.values.get(&from_sc_key).copied();
+        if let Some(tr) = s.track_mut(to_track)
+            && let Some(slot) = tr.mixer.inserts.get_mut(to)
+        {
+            *slot = cloned;
+        }
+        match sc {
+            Some(v) => {
+                s.edit.values.insert(to_sc_key, v);
+            }
+            None => {
+                s.edit.values.remove(&to_sc_key);
+            }
+        }
+    } else if from_track == to_track {
+        if let Some(tr) = s.track_mut(from_track) {
+            tr.mixer.inserts.swap(from, to);
+        }
+        let a = s.edit.values.remove(&from_sc_key);
+        let b = s.edit.values.remove(&to_sc_key);
+        if let Some(v) = a {
+            s.edit.values.insert(to_sc_key, v);
+        }
+        if let Some(v) = b {
+            s.edit.values.insert(from_sc_key, v);
+        }
+    } else {
+        let a = s.track_mut(from_track).and_then(|tr| tr.mixer.inserts.get_mut(from)).and_then(Option::take);
+        let b = s.track_mut(to_track).and_then(|tr| tr.mixer.inserts.get_mut(to)).and_then(Option::take);
+        if let Some(tr) = s.track_mut(to_track)
+            && let Some(slot) = tr.mixer.inserts.get_mut(to)
+        {
+            *slot = a;
+        }
+        if let Some(tr) = s.track_mut(from_track)
+            && let Some(slot) = tr.mixer.inserts.get_mut(from)
+        {
+            *slot = b;
+        }
+        let sa = s.edit.values.remove(&from_sc_key);
+        let sb = s.edit.values.remove(&to_sc_key);
+        if let Some(v) = sa {
+            s.edit.values.insert(to_sc_key, v);
+        }
+        if let Some(v) = sb {
+            s.edit.values.insert(from_sc_key, v);
+        }
+    }
+    Ok(json!({"from_track": from_track.0, "to_track": to_track.0, "from": from, "to": to, "copy": copy}))
+}
+
+fn send_move(e: &mut Engine, p: &Value) -> Result<Value> {
+    let from_track = tracks_required(e, "mix.send_move", p)?.first().copied().ok_or_else(|| bad("mix.send_move", "no track"))?;
+    let to_track = p.get("to_track").and_then(Value::as_u64).map(TrackId).unwrap_or(from_track);
+    let from = slot_of(p, "from", SEND_SLOTS).ok_or_else(|| bad("mix.send_move", "`from` slot"))?;
+    let to = slot_of(p, "to", SEND_SLOTS).ok_or_else(|| bad("mix.send_move", "`to` slot"))?;
+    let copy = bool_or(p, "copy", false);
+    if from_track == to_track && from == to {
+        return Ok(json!({}));
+    }
+    let s = e.session_mut();
+    if copy {
+        let cloned = s.track(from_track).and_then(|tr| tr.mixer.sends.get(from)).cloned().flatten();
+        if let Some(tr) = s.track_mut(to_track)
+            && let Some(slot) = tr.mixer.sends.get_mut(to)
+        {
+            *slot = cloned;
+        }
+    } else if from_track == to_track {
+        if let Some(tr) = s.track_mut(from_track) {
+            tr.mixer.sends.swap(from, to);
+        }
+    } else {
+        let a = s.track_mut(from_track).and_then(|tr| tr.mixer.sends.get_mut(from)).and_then(Option::take);
+        let b = s.track_mut(to_track).and_then(|tr| tr.mixer.sends.get_mut(to)).and_then(Option::take);
+        if let Some(tr) = s.track_mut(to_track)
+            && let Some(slot) = tr.mixer.sends.get_mut(to)
+        {
+            *slot = a;
+        }
+        if let Some(tr) = s.track_mut(from_track)
+            && let Some(slot) = tr.mixer.sends.get_mut(from)
+        {
+            *slot = b;
+        }
+    }
+    Ok(json!({"from_track": from_track.0, "to_track": to_track.0, "from": from, "to": to, "copy": copy}))
 }
 
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
