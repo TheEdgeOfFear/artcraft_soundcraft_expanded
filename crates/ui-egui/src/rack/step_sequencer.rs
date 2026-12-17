@@ -5,8 +5,11 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use egui::{Color32, Frame, RichText, ScrollArea, Stroke, Ui, vec2};
 use serde_json::json;
-use soundcraft_dsp::plugins::drum_rack::{self, BASE_NOTE, PAD_COUNT};
+use soundcraft_dsp::plugins::drum_rack::{self, BASE_NOTE, DrumRackBank, PAD_COUNT, PadConfig, PadSample};
 use soundcraft_engine::cmd::rack::euclidean_pattern;
+use soundcraft_midi::{Note, Sequence};
+use soundcraft_model::{Clip, ClipContent};
+use soundcraft_time::TICKS_PER_QUARTER;
 
 fn lane_step_hash(mut x: u64) -> f32 {
     x ^= x >> 33;
@@ -392,8 +395,26 @@ fn draw_drum_pad_matrix(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
     let mut trigger_pad: Option<usize> = None;
 
     ui.columns(2, |cols| {
-        // Left: 4x4 tactile velocity pad bank
-        cols[0].label(RichText::new("16-Pad Hybrid Drum Rack (Notes 36..51)").font(bold(12.0)));
+        // Left: 4x4 tactile velocity pad bank + Transient Loop Slicer
+        cols[0].horizontal_wrapped(|ui| {
+            ui.label(RichText::new("16-Pad Hybrid Drum Rack (Notes 36..51)").font(bold(12.0)));
+            ui.separator();
+            let mode_lbl = if app.rack.slice_equal_mode { "Slice: Equal 16" } else { "Slice: Transients" };
+            if ui.small_button(mode_lbl).on_hover_text("Toggle between Transient Onset detection and Equal 16 slices").clicked() {
+                app.rack.slice_equal_mode = !app.rack.slice_equal_mode;
+            }
+            ui.checkbox(&mut app.rack.slice_auto_pattern, "Auto-Fill Pattern");
+            if ui
+                .add(
+                    egui::Button::new(RichText::new("Slice Audio Loop -> 16 Pads...").small().color(Color32::WHITE))
+                        .fill(Color32::from_rgb(54, 92, 130)),
+                )
+                .on_hover_text("Detect transients/BPM in an audio loop and chop up to 16 slices onto Pads 1..16")
+                .clicked()
+            {
+                slice_loop_to_16_pads(app);
+            }
+        });
         egui::Grid::new("drum_rack_4x4").spacing(vec2(6.0, 6.0)).show(&mut cols[0], |ui| {
             for row in (0..4).rev() {
                 for col in 0..4 {
@@ -556,7 +577,192 @@ fn draw_midi_generators_bar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
                 }
             }
         });
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("Groove & Swing Pool:").font(bold(11.0)));
+            let cur_idx = app.rack.groove_template.min(GROOVE_TEMPLATES.len() - 1);
+            egui::ComboBox::from_id_salt("rack_groove_pool").selected_text(GROOVE_TEMPLATES[cur_idx].0).width(165.0).show_ui(ui, |ui| {
+                for (idx, tmpl) in GROOVE_TEMPLATES.iter().enumerate() {
+                    ui.selectable_value(&mut app.rack.groove_template, idx, tmpl.0);
+                }
+            });
+            if ui.small_button("Apply to Sequencer").clicked() {
+                apply_groove_to_sequencer(app);
+            }
+            if ui.small_button("Apply to MIDI Clips").clicked() {
+                apply_groove_to_midi_clips(app);
+            }
+        });
     });
+}
+
+/// `(name, swing_pct_for_seq, 4-step micro timing offsets [-0.5..0.5], 4-step velocity multipliers)`.
+const GROOVE_TEMPLATES: &[(&str, f32, [f32; 4], [f32; 4])] = &[
+    ("Straight (50%)", 0.0, [0.0, 0.0, 0.0, 0.0], [1.05, 0.90, 0.98, 0.88]),
+    ("MPC 16-Bit 54%", 0.16, [0.0, 0.08, 0.0, 0.08], [1.06, 0.86, 1.00, 0.84]),
+    ("MPC 16-Bit 58%", 0.32, [0.0, 0.16, 0.0, 0.16], [1.08, 0.84, 1.00, 0.82]),
+    ("MPC 16-Bit 62%", 0.48, [0.0, 0.24, 0.0, 0.24], [1.10, 0.80, 1.02, 0.78]),
+    ("MPC 16-Bit 66%", 0.64, [0.0, 0.32, 0.0, 0.32], [1.10, 0.76, 1.02, 0.74]),
+    ("Triplet Shuffle", 0.66, [0.0, 0.33, 0.02, 0.33], [1.08, 0.74, 1.00, 0.72]),
+    ("Laid-Back Pocket", 0.20, [0.03, 0.11, 0.04, 0.13], [1.00, 0.88, 0.96, 0.85]),
+    ("Pushed Energetic", 0.10, [-0.04, 0.04, -0.03, 0.05], [1.10, 0.95, 1.05, 0.92]),
+    ("Humanize Live", 0.12, [-0.03, 0.07, 0.02, -0.05], [1.04, 0.82, 0.94, 0.86]),
+];
+
+fn apply_groove_to_sequencer(app: &mut SoundApp) {
+    let idx = app.rack.groove_template.min(GROOVE_TEMPLATES.len() - 1);
+    let (name, swing_pct, micro, vel_mul) = GROOVE_TEMPLATES[idx];
+    app.rack.seq_swing = swing_pct;
+    for lane in &mut app.rack.lanes {
+        for (si, st) in lane.steps.iter_mut().enumerate() {
+            let phase = si % 4;
+            st.micro = micro[phase];
+            let base = if phase == 0 { 114.0 } else { 96.0 };
+            st.vel = (base * vel_mul[phase]).round().clamp(24.0, 127.0) as u8;
+        }
+    }
+    app.rack.status = format!("Applied Groove `{name}` across Step Sequencer lanes.");
+}
+
+fn apply_groove_to_midi_clips(app: &mut SoundApp) {
+    let Some(tid) = active_track(app) else {
+        app.rack.status = "Select a MIDI or Instrument track first.".into();
+        return;
+    };
+    let idx = app.rack.groove_template.min(GROOVE_TEMPLATES.len() - 1);
+    let (name, _, micro, vel_mul) = GROOVE_TEMPLATES[idx];
+    let step_ticks = (TICKS_PER_QUARTER / 4) as f32;
+
+    let mut notes_touched = 0usize;
+    {
+        let s = app.engine.session_mut();
+        let selected_clips = s.edit.selected_clips.clone();
+        let has_selected = !selected_clips.is_empty();
+        if let Some(tr) = s.track_mut(tid) {
+            for pl in &mut tr.playlists {
+                for clip in &mut pl.clips {
+                    if has_selected && !selected_clips.contains(&clip.id) {
+                        continue;
+                    }
+                    if let ClipContent::Midi { sequence } = &mut clip.content {
+                        for n in &mut sequence.notes {
+                            let step_pos = ((n.start as f32) / step_ticks).round().max(0.0) as usize;
+                            let phase = step_pos % 4;
+                            let shift = (micro[phase] * step_ticks).round() as i64;
+                            let grid_start = (step_pos as i64) * (TICKS_PER_QUARTER / 4);
+                            n.start = (grid_start + shift).max(0);
+                            n.velocity = (f32::from(n.velocity) * vel_mul[phase]).round().clamp(1.0, 127.0) as u8;
+                            notes_touched += 1;
+                        }
+                        sequence.sort();
+                    }
+                }
+            }
+        }
+    }
+    app.engine.revision = app.engine.revision.wrapping_add(1);
+    app.rack.status = format!("Applied Groove `{name}` to {notes_touched} MIDI clip note(s).");
+}
+
+fn slice_loop_to_16_pads(app: &mut SoundApp) {
+    let Some(path) =
+        app.services.pick_open.as_ref().and_then(|f| f("Slice Audio Loop Across 16 Pads", &["wav", "flac", "aif", "aiff", "mp3", "ogg"]))
+    else {
+        return;
+    };
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) => {
+            app.rack.status = format!("Could not read audio loop: {e}");
+            return;
+        }
+    };
+    let buf = match craft_audio::decode(&bytes, None) {
+        Ok((_, b)) if !b.channels.is_empty() => b,
+        Ok(_) => {
+            app.rack.status = "Audio loop had no channels.".into();
+            return;
+        }
+        Err(e) => {
+            app.rack.status = format!("Could not decode audio loop: {e}");
+            return;
+        }
+    };
+
+    let frames = buf.channels[0].len();
+    if frames == 0 {
+        app.rack.status = "Audio loop is empty.".into();
+        return;
+    }
+    let lc_buf = loopcraft_dsp::AudioBuffer { sample_rate: buf.sample_rate, channels: buf.channels.clone() };
+    let est_bpm = loopcraft_dsp::tempo(&lc_buf);
+    let found = loopcraft_dsp::onsets(&lc_buf);
+    let slicing = if !app.rack.slice_equal_mode && found.len() >= 2 {
+        loopcraft_dsp::Slicing::Onsets(&found, 0.12)
+    } else {
+        loopcraft_dsp::Slicing::Equal(PAD_COUNT)
+    };
+
+    let left = &buf.channels[0];
+    let right = buf.channels.get(1).unwrap_or(left);
+    let src_tag = path.to_string_lossy().into_owned();
+    let mut bank = DrumRackBank::default();
+    let mut slice_count = 0usize;
+
+    for (pad, cfg) in bank.pads.iter_mut().enumerate() {
+        *cfg = PadConfig::default_for(pad);
+        if let Some((from, to)) = slicing.bounds(frames, pad)
+            && to > from
+            && let (Some(sl), Some(sr)) = (left.get(from..to), right.get(from..to))
+        {
+            let name = format!("Slice {:02}", pad + 1);
+            if let Some(sample) = PadSample::from_stereo(&name, buf.sample_rate as f32, sl, sr) {
+                cfg.name = name;
+                cfg.choke_group = 1;
+                cfg.decay_ms = 2200.0;
+                cfg.sample_path = Some(src_tag.clone());
+                cfg.sample = Some(sample);
+                slice_count += 1;
+            }
+        }
+    }
+
+    drum_rack::set_bank(bank);
+    app.rack.selected_pad = 0;
+
+    if app.rack.slice_auto_pattern && slice_count > 0 {
+        if let Some(tid) = active_track(app).filter(|id| app.engine.session().track(*id).is_some_and(|tr| tr.kind.is_midi())) {
+            let mut seq = Sequence::default();
+            let step_ticks = TICKS_PER_QUARTER / 4;
+            for i in 0..16 {
+                let pad_idx = i % slice_count;
+                seq.notes.push(Note {
+                    pitch: BASE_NOTE + pad_idx as u8,
+                    velocity: if i % 4 == 0 { 118 } else { 102 },
+                    release_velocity: 64,
+                    channel: 0,
+                    start: (i as i64) * step_ticks,
+                    length: step_ticks - 15,
+                });
+            }
+            seq.sort();
+            let s = app.engine.session_mut();
+            let start = s.edit.selection.start.max(0);
+            let cid = s.new_clip_id();
+            let stem = path.file_stem().and_then(|n| n.to_str()).unwrap_or("Sliced Loop");
+            soundcraft_engine::edit::place_clip(s, tid, Clip::midi(cid, format!("Chop: {stem}"), start, TICKS_PER_QUARTER * 4, seq));
+            app.engine.revision = app.engine.revision.wrapping_add(1);
+        } else if let Some(lane) = app.rack.lanes.first_mut() {
+            lane.note = BASE_NOTE;
+            lane.length = slice_count.clamp(1, 16);
+            for (i, st) in lane.steps.iter_mut().take(16).enumerate() {
+                st.on = i < slice_count;
+                st.pitch_off = (i % slice_count) as i8;
+            }
+        }
+    }
+
+    let bpm_txt = est_bpm.map(|b| format!(" (~{b:.1} BPM)")).unwrap_or_default();
+    app.rack.status = format!("Sliced `{}` into {slice_count} choke-grouped pads{bpm_txt}.", path.display());
 }
 
 fn run_midi_gen(app: &mut SoundApp, mode: &str) {

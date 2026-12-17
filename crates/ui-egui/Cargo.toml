@@ -27,6 +27,12 @@ soundcraft-mix.workspace = true
 soundcraft-engine.workspace = true
 soundcraft-playback.workspace = true
 soundcraft-video.workspace = true
+loopcraft-dsp.workspace = true
+loopcraft-project.workspace = true
+loopcraft-audio.workspace = true
+loopcraft-engine.workspace = true
+loopcraft-plugins.workspace = true
+loopcraft-ui-egui.workspace = true
 # 0.37 makes the bundled faces opt-in; the app's own font loader starts from
 # `FontDefinitions::default()`, and kittest never supplies fonts to this root.
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }

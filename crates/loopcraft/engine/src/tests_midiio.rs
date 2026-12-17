@@ -1,0 +1,1527 @@
+//! MIDI files in and out: hand-built files imported, projects exported, and a song taken round.
+
+use std::path::PathBuf;
+
+use loopcraft_dsp::Preset;
+use loopcraft_midi::{Change, DRUMS, Smf, Tempo, TimeSignature, Track};
+use loopcraft_project::ChannelSettings;
+
+use super::*;
+
+fn run(s: &mut Session, id: &str, p: Value) -> Value {
+    s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
+}
+
+/// A folder of this test's own, and the path of a file in it.
+fn folder(test: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("loopcraft-midiio-{test}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn saved(dir: &std::path::Path, name: &str, smf: &Smf) -> String {
+    let path = dir.join(name);
+    std::fs::write(&path, midi::write(smf)).unwrap();
+    path.to_str().unwrap().to_string()
+}
+
+fn note(start: u32, len: u32, key: u8, vel: u8, channel: u8) -> midi::Note {
+    midi::Note { start, len, key, vel, channel }
+}
+
+fn set(tick: u32, channel: u8, what: What, value: i16) -> Change {
+    Change { tick, channel, what, value }
+}
+
+fn marker(tick: u32, name: &str) -> midi::Marker {
+    midi::Marker { tick, name: name.into() }
+}
+
+/// A bass, a pad and drums in 3/4 at 480 ticks a beat, with two tempo changes, a change of
+/// signature and two markers.
+fn song() -> Smf {
+    Smf {
+        ppq: 480,
+        tempos: vec![Tempo { tick: 0, bpm: 120.0 }, Tempo { tick: 3840, bpm: 100.0 }, Tempo { tick: 7680, bpm: 150.0 }],
+        time_signatures: vec![TimeSignature { tick: 0, beats: 3, unit: 4 }, TimeSignature { tick: 5760, beats: 4, unit: 4 }],
+        markers: vec![marker(0, "Intro"), marker(2880, "Verse")],
+        tracks: vec![
+            Track {
+                name: "Bass".into(),
+                notes: vec![note(0, 480, 36, 100, 0), note(480, 240, 38, 64, 0), note(2880, 960, 36, 127, 0)],
+                changes: vec![set(0, 0, What::Program, 33), set(0, 0, What::Control(cc::VOLUME), 100), set(0, 0, What::Control(cc::PAN), 0)],
+                ..Track::default()
+            },
+            Track {
+                name: "Pad".into(),
+                notes: [60, 64, 67].map(|key| note(0, 1440, key, 80, 1)).to_vec(),
+                changes: vec![
+                    set(0, 1, What::Program, 89),
+                    set(10, 1, What::Control(cc::MODULATION), 40),
+                    set(20, 1, What::Control(cc::MODULATION), 0),
+                    set(30, 1, What::Bend, 2000),
+                    set(40, 1, What::Control(cc::VOLUME), 127),
+                    set(50, 1, What::Control(cc::VOLUME), 60),
+                ],
+                ..Track::default()
+            },
+            // A kick, a closed hat, a snare, and a shaker the Drum Machine has nothing for.
+            Track {
+                notes: vec![
+                    note(0, 120, 36, 110, DRUMS),
+                    note(240, 120, 42, 90, DRUMS),
+                    note(480, 120, 38, 100, DRUMS),
+                    note(720, 120, 82, 100, DRUMS),
+                ],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    }
+}
+
+/// (start, length, key, velocity as a file has it) of a channel's notes in a pattern, in order.
+fn notes_of(s: &Session, pattern: usize, channel: usize) -> Vec<(u32, u32, u8, u8)> {
+    let id = s.project.channels[channel].id;
+    let mut notes: Vec<_> =
+        s.project.patterns[pattern].notes.get(&id).into_iter().flatten().map(|n| (n.start, n.len, n.key, (n.vel * 127.0).round() as u8)).collect();
+    notes.sort_unstable();
+    notes
+}
+
+fn sound(s: &Session) {
+    assert_eq!((*s.project).clone().sanitise(), Vec::<String>::new(), "the project needs no repair");
+}
+
+#[test]
+fn a_file_of_two_tracks_and_drums_becomes_three_channels_that_play_as_it_does() {
+    let dir = folder("song");
+    let path = saved(&dir, "My Song.mid", &song());
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    let p = &*s.project;
+    sound(&s);
+
+    // A channel a track, named after it, on the instrument of its program's family.
+    assert_eq!(out["channels"], json!([0, 1, 2]));
+    let channels: Vec<_> = p.channels.iter().map(|c| (c.name.as_str(), c.plugin.kind)).collect();
+    assert_eq!(channels, [("Bass", PluginKind::BassLine), ("Pad", PluginKind::SuperSaw), ("Drums", PluginKind::DrumMachine)]);
+    // The volume and pan set with the notes are the channel's: 100 of 127, hard left. The pad sets
+    // none before its notes, so it starts at the default.
+    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6 && p.channels[0].pan == -1.0 && p.channels[1].volume == Channel::default().volume);
+    assert_eq!((p.channels[2].volume, p.channels[2].pan), (Channel::default().volume, 0.0));
+
+    // The notes, at the project's 96 ticks a beat, with their lengths and velocities.
+    assert_eq!(notes_of(&s, 0, 0), [(0, 96, 36, 100), (96, 48, 38, 64), (576, 192, 36, 127)]);
+    assert_eq!(notes_of(&s, 0, 1), [(0, 288, 60, 80), (0, 288, 64, 80), (0, 288, 67, 80)]);
+    // The drums on the Drum Machine's keys: kick, closed hat, snare.
+    assert_eq!(notes_of(&s, 0, 2), [(0, 24, 60, 110), (48, 24, 62, 90), (96, 24, 61, 100)]);
+    assert_eq!(
+        (&out["notes"], &out["patterns"], &out["pattern"], p.patterns.len(), p.patterns[0].name.as_str()),
+        (&json!(9), &json!([0]), &json!(0), 1, "My Song")
+    );
+
+    // The signature is the project's; its change is a signature marker beside the file's own markers.
+    assert_eq!((p.beats_per_bar, p.beat_unit, &out["signature"]), (3, 4, &json!("3/4")));
+    let markers: Vec<_> = p.markers.iter().map(|m| (m.tick, m.name.as_str(), m.kind)).collect();
+    assert_eq!(markers, [(0, "Intro", MarkerKind::Plain), (576, "Verse", MarkerKind::Plain), (1152, "4/4", MarkerKind::Signature)]);
+    assert_eq!(p.bars().sections().map(|s| (s.tick, s.bar, s.len)).collect::<Vec<_>>(), [(0, 0, 288), (1152, 4, 384)]);
+    assert!(!out["warnings"].to_string().contains("signature"), "{out}");
+
+    // The tempo map: the first tempo is the project's, and the changes are steps of a tempo clip.
+    assert_eq!((p.tempo, &out["bpm"], &out["tempo_changes"], p.automation.len()), (120.0, &json!(120.0), &json!(2), 2));
+    let curve = &p.automation[0];
+    assert_eq!(
+        (&curve.target, curve.points.iter().map(|pt| (pt.tick, pt.mode)).collect::<Vec<_>>()),
+        (&Target::Tempo, [0, 768, 1536].map(|t| (t, CurveMode::Hold)).to_vec())
+    );
+    for (tick, bpm) in [(0.0, 120.0), (767.0, 120.0), (768.0, 100.0), (1535.0, 100.0), (1536.0, 150.0), (1900.0, 150.0)] {
+        assert!((tempo_at(p, tick) - bpm).abs() < 1e-3, "{tick}: {}", tempo_at(p, tick));
+    }
+    // Eight beats at 120 and eight at 100 before the third tempo: 4 s and 4.8 s.
+    assert!((loopcraft_audio::song_secs(p, 1536.0) - 8.8).abs() < 1e-3);
+
+    // The pad's volume, which it first changes after its notes start, is a curve of steps from
+    // the channel's default, each change at its own tick.
+    let pad = &p.automation[1];
+    let steps = vec![(0, Channel::default().volume, CurveMode::Hold), (8, 1.0, CurveMode::Hold), (10, 60.0 / 127.0, CurveMode::Hold)];
+    assert_eq!(
+        (pad.name.as_str(), &pad.target, pad.points.iter().map(|pt| (pt.tick, pt.value, pt.mode)).collect::<Vec<_>>()),
+        ("Pad volume", &Target::ChannelVolume { channel: p.channels[1].id }, steps)
+    );
+
+    // One clip plays the pattern from the start, for the three bars its notes take; the tempo clip
+    // covers the map, the volume clip the notes.
+    let clips: Vec<_> = p.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
+    assert_eq!(
+        clips,
+        [
+            (0, 0, 864, ClipSource::Pattern { index: 0 }),
+            (1, 0, 2016, ClipSource::Automation { index: 0 }),
+            (2, 0, 864, ClipSource::Automation { index: 1 })
+        ]
+    );
+    assert!(s.song_mode && s.path.is_none() && p.title == "My Song");
+
+    // What a project has no place for is counted, not passed over: the SuperSaw has nothing the modulation wheel moves.
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2, "pitch bend": 1, "drum notes of a sound the Drum Machine has no piece for": 1}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_sustain_pedal_lengthens_the_notes_held_under_it() {
+    let dir = folder("pedal");
+    let pedal = |tick, value| set(tick, 0, What::Control(cc::SUSTAIN), value);
+    let file = Smf {
+        tracks: vec![
+            Track {
+                name: "Piano".into(),
+                // Released under the pedal (down 50 to 500): they ring until it comes up, but the
+                // key struck again at 300 ends the note ringing on it. Released between pedals: as
+                // written. Under the second pedal, which never comes up: to the end of the track.
+                notes: vec![
+                    note(0, 100, 60, 90, 0),
+                    note(200, 100, 62, 90, 0),
+                    note(300, 50, 60, 90, 0),
+                    note(510, 40, 65, 90, 0),
+                    note(600, 50, 60, 90, 0),
+                    note(1000, 50, 64, 90, 0),
+                ],
+                changes: vec![pedal(50, 127), pedal(60, 100), pedal(500, 0), pedal(505, 20), pedal(620, 64)],
+                ..Track::default()
+            },
+            Track {
+                name: "Kit".into(),
+                notes: vec![note(0, 10, 36, 90, DRUMS)],
+                changes: vec![set(0, DRUMS, What::Control(cc::SUSTAIN), 127)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "pedal.mid", &file), "mode": "newProject"}));
+    assert_eq!(
+        notes_of(&s, 0, 0),
+        [(0, 300, 60, 90), (200, 300, 62, 90), (300, 200, 60, 90), (510, 40, 65, 90), (600, 450, 60, 90), (1000, 50, 64, 90)]
+    );
+    assert_eq!(
+        (notes_of(&s, 0, 1), &out["sustained"], &out["dropped"]),
+        (vec![(0, 10, 60, 90)], &json!(4), &json!({})),
+        "a drum is not held by a pedal"
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn volume_expression_pan_and_modulation_become_automation_clips() {
+    let dir = folder("curves");
+    let control = |tick, channel, cc: u8, value| set(tick, channel, What::Control(cc), value);
+    let file = Smf {
+        tracks: vec![
+            Track {
+                name: "Lead".into(),
+                notes: vec![note(0, 384, 60, 100, 0)],
+                // Expression halves the volume at 96, the volume halves at 192; the pan goes hard
+                // right at 96 (the last of the changes there) and stays.
+                changes: vec![
+                    control(0, 0, cc::VOLUME, 100),
+                    control(0, 0, cc::EXPRESSION, 127),
+                    control(0, 0, cc::PAN, 64),
+                    control(96, 0, cc::EXPRESSION, 64),
+                    control(96, 0, cc::PAN, 0),
+                    control(96, 0, cc::PAN, 127),
+                    control(192, 0, cc::VOLUME, 50),
+                    control(200, 0, cc::PAN, 127),
+                ],
+                ..Track::default()
+            },
+            Track {
+                name: "Sweep".into(),
+                notes: vec![note(0, 384, 64, 100, 1)],
+                changes: vec![
+                    set(0, 1, What::Program, 96),
+                    control(0, 1, cc::MODULATION, 0),
+                    control(48, 1, cc::MODULATION, 127),
+                    control(96, 1, cc::MODULATION, 64),
+                ],
+                ..Track::default()
+            },
+            Track {
+                name: "Pad".into(),
+                notes: vec![note(0, 384, 67, 100, 2)],
+                changes: vec![
+                    set(0, 2, What::Program, 89),
+                    control(0, 2, cc::MODULATION, 10),
+                    control(10, 2, cc::MODULATION, 20),
+                    control(0, 2, 74, 30),
+                ],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "newProject"}));
+    let p = &*s.project;
+    sound(&s);
+    let kinds: Vec<_> = p.channels.iter().map(|c| c.plugin.kind).collect();
+    assert_eq!(kinds, [PluginKind::Pluck, PluginKind::Wavetable, PluginKind::SuperSaw]);
+    let (lead, sweep) = (p.channels[0].id, p.channels[1].id);
+
+    // The first values are the channels' settings.
+    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6 && p.channels[0].pan == 0.0);
+    assert_eq!(p.channels[1].plugin.get(wavetable::LFO_DEPTH), 0.0);
+
+    // The changes after them are curves of steps, levels on the targets' scales.
+    let curves: Vec<_> =
+        p.automation.iter().map(|a| (a.name.as_str(), a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let volume = |v: f32, e: f32| v / 127.0 * (e / 127.0);
+    assert_eq!(
+        curves,
+        [
+            (
+                "Lead volume",
+                Target::ChannelVolume { channel: lead },
+                vec![(0, volume(100.0, 127.0)), (96, volume(100.0, 64.0)), (192, volume(50.0, 64.0))]
+            ),
+            ("Lead pan", Target::ChannelPan { channel: lead }, vec![(0, 0.5), (96, 1.0)]),
+            ("Sweep LFO depth", Target::ChannelParam { channel: sweep, param: wavetable::LFO_DEPTH }, vec![(0, 0.0), (48, 1.0), (96, 64.0 / 127.0)]),
+        ]
+    );
+    assert!(p.automation.iter().all(|a| a.points.iter().all(|pt| pt.mode == CurveMode::Hold)));
+    // A clip each, on tracks of their own after the pattern's, over the notes: the changes inside
+    // the bar the notes take do not make the song any longer.
+    let clips: Vec<_> = p.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
+    assert_eq!(&clips[1..], (0..3).map(|i| (i + 1, 0, 384, ClipSource::Automation { index: i })).collect::<Vec<_>>());
+    assert_eq!(clips[0].2, 384);
+    // Played, the curves move their targets.
+    let mut moved = p.clone();
+    for (auto, tick) in [(0, 200.0), (1, 200.0), (2, 60.0)] {
+        let level = p.automation[auto].value_at(tick, p.tempo).unwrap();
+        moved.apply_automation(&p.automation[auto].target, level);
+    }
+    assert!((moved.channels[0].volume - volume(50.0, 64.0)).abs() < 1e-6 && moved.channels[0].pan == 1.0);
+    assert_eq!(moved.channels[1].plugin.get(wavetable::LFO_DEPTH), 1.0);
+
+    // Only what has no target is dropped: the SuperSaw's modulation and the other controller.
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2, "other controllers": 1}));
+
+    // Into a pattern, the controllers of the part taken have no place: all eight, the first settings too, are counted.
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "intoPattern", "part": 0}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 8, "other controllers": 1}));
+
+    // A curve never goes on a locked or a muted track (where it would not play): with every track
+    // one or the other, the curves get tracks added after them.
+    let curve_tracks =
+        |s: &Session| s.project.clips.iter().filter(|c| matches!(c.source, ClipSource::Automation { .. })).map(|c| c.track).collect::<Vec<_>>();
+    for (locked, muted) in [(true, false), (false, true)] {
+        let mut s = Session::default();
+        let count = s.project.tracks.len();
+        s.edit().tracks.iter_mut().for_each(|t| (t.locked, t.muted) = (locked, muted));
+        run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
+        assert_eq!((curve_tracks(&s), s.project.tracks.len()), (vec![count, count + 1, count + 2], count + 3));
+    }
+    // With the playlist full of locked tracks, a curve has nowhere to go: it is counted.
+    let mut s = Session::default();
+    s.edit().tracks.resize(loopcraft_project::MAX_TRACKS, loopcraft_project::Track::default());
+    s.edit().tracks.iter_mut().for_each(|t| t.locked = true);
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels"}));
+    assert!(s.project.automation.is_empty() && s.project.tracks.len() == loopcraft_project::MAX_TRACKS, "{out}");
+    assert_eq!(out["dropped"]["controller changes with no playlist track to play them on"], json!(5));
+
+    // With the notes sent to track 2 and track 0 muted, the curves take tracks 1, 3 and 4.
+    let mut s = Session::default();
+    s.edit().tracks[0].muted = true;
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "curves.mid", &file), "mode": "appendChannels", "track": 2}));
+    assert_eq!(curve_tracks(&s), [1, 3, 4]);
+
+    // Cut at a marker off the bar line, the patterns end at 100 + 384 (the notes from 100 to 390
+    // take a bar from there): the curve, which changes inside that, ends there too.
+    let marked = Smf {
+        tracks: vec![Track {
+            name: "Lead".into(),
+            notes: vec![note(100, 290, 60, 100, 0)],
+            changes: vec![control(0, 0, cc::VOLUME, 100), control(192, 0, cc::VOLUME, 50)],
+            ..Track::default()
+        }],
+        markers: vec![marker(100, "Verse")],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "marked.mid", &marked), "mode": "newProject", "patterns": "byMarkers"}));
+    let spans: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.len, matches!(c.source, ClipSource::Automation { .. }))).collect();
+    assert_eq!(spans, [(100, 384, false), (0, 484, true)]);
+
+    // A change past the notes stretches its clip only as far as it needs: to the bar it is in.
+    let mut late = file.clone();
+    late.tracks[0].changes.push(control(500, 0, cc::PAN, 0));
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "late.mid", &late), "mode": "newProject"}));
+    let lens: Vec<_> = s.project.clips.iter().map(|c| c.len).collect();
+    assert_eq!(lens, [384, 384, 768, 384]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn expression_and_modulation_start_at_rest_and_move_where_the_file_moves_them() {
+    let dir = folder("rest");
+    let control = |tick, channel, cc: u8, value| set(tick, channel, What::Control(cc), value);
+    // Held notes; the file sets the expression and the modulation only a beat in.
+    let file = Smf {
+        tracks: vec![
+            Track {
+                name: "Lead".into(),
+                notes: vec![note(0, 384, 60, 100, 0)],
+                changes: vec![control(96, 0, cc::EXPRESSION, 0)],
+                ..Track::default()
+            },
+            Track {
+                name: "Strings".into(),
+                notes: vec![note(0, 384, 64, 100, 1)],
+                changes: vec![set(0, 1, What::Program, 48), control(96, 1, cc::MODULATION, 127)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "rest.mid", &file), "mode": "newProject"}));
+    let p = &*s.project;
+    assert_eq!(p.channels[1].plugin.kind, PluginKind::Strings);
+    let (lead, strings) = (p.channels[0].id, p.channels[1].id);
+    // The lead sounds at the channel's own level until the expression closes it; the vibrato is
+    // still until the wheel opens it, and the depth all the way up is the most the instrument has.
+    assert_eq!((p.channels[0].volume, p.channels[1].plugin.get(strings::VIBRATO)), (Channel::default().volume, 0.0));
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    assert_eq!(
+        curves,
+        [
+            (Target::ChannelVolume { channel: lead }, vec![(0, Channel::default().volume), (96, 0.0)]),
+            (Target::ChannelParam { channel: strings, param: strings::VIBRATO }, vec![(0, 0.0), (96, 1.0)]),
+        ]
+    );
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+
+    // Into a pattern, the one expression change is counted: nothing of it was brought in.
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "rest.mid", &file), "mode": "intoPattern", "part": 0}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 1}));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn controllers_follow_their_midi_channel_across_tracks_and_merged_channels_keep_one() {
+    let dir = folder("streams");
+    let control = |tick, channel, cc: u8, value| set(tick, channel, What::Control(cc), value);
+    // A format 1 file: the notes of channel 1 on one track, its volume on a mixing track that
+    // also sets channel 6, which plays nothing.
+    let file = Smf {
+        format: 1,
+        tracks: vec![
+            Track { name: "Keys".into(), notes: vec![note(0, 384, 60, 100, 0)], ..Track::default() },
+            Track {
+                name: "Mix".into(),
+                changes: vec![control(0, 0, cc::VOLUME, 127), control(192, 0, cc::VOLUME, 0), control(0, 5, cc::VOLUME, 90)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    for split in ["byChannel", "byTrack"] {
+        let mut s = Session::default();
+        let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "mix.mid", &file), "mode": "newProject", "split": split}));
+        let p = &*s.project;
+        assert_eq!(p.channels.len(), 1, "{split}");
+        let curve: Vec<_> =
+            p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+        assert_eq!(curve, [(Target::ChannelVolume { channel: p.channels[0].id }, vec![(0, 1.0), (192, 0.0)])], "{split}");
+        assert_eq!(out["dropped"], json!({"controller changes of a MIDI channel no notes are brought in for": 1}), "{split}");
+    }
+
+    // Two tracks that play the same channel, by track: the mixing track's volume is for both.
+    let mut shared = file.clone();
+    shared.tracks.insert(1, Track { name: "Bass".into(), notes: vec![note(0, 384, 36, 100, 0)], ..Track::default() });
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "shared.mid", &shared), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p.channels.iter().map(|c| (Target::ChannelVolume { channel: c.id }, vec![(0, 1.0), (192, 0.0)])).collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert_eq!(out["dropped"], json!({"controller changes of a MIDI channel no notes are brought in for": 1}));
+    // The same with the volume on one of the two tracks that play the channel: it sets the
+    // channel, so the other track, which sets nothing of its own, follows it too.
+    let mut on_keys = shared.clone();
+    on_keys.tracks.remove(2);
+    on_keys.tracks[0].changes = vec![control(0, 0, cc::VOLUME, 127), control(192, 0, cc::VOLUME, 0)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "on_keys.mid", &on_keys), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p.channels.iter().map(|c| (Target::ChannelVolume { channel: c.id }, vec![(0, 1.0), (192, 0.0)])).collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // A track that sets the channel's volume itself (before its notes) starts at its own, and the
+    // channel's later change, on the other track, moves both.
+    let mut own = on_keys.clone();
+    own.tracks[1].changes = vec![control(0, 0, cc::VOLUME, 64)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "own.mid", &own), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+    assert_eq!((curves, p.channels[1].volume), (vec![vec![(0, 1.0), (192, 0.0)], vec![(0, 64.0 / 127.0), (192, 0.0)]], 64.0 / 127.0));
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // Both tracks set the expression; only the first changes it later: both follow the change.
+    let mut both_set = on_keys.clone();
+    both_set.tracks[0].changes = vec![control(0, 0, cc::EXPRESSION, 127), control(192, 0, cc::EXPRESSION, 0)];
+    both_set.tracks[1].changes = vec![control(0, 0, cc::EXPRESSION, 100)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "both_set.mid", &both_set), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let volume = Channel::default().volume;
+    let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+    assert_eq!(curves, [vec![(0, volume), (192, 0.0)], vec![(0, volume * (100.0 / 127.0)), (192, 0.0)]]);
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // Into one pattern, the one change both parts take is counted once, with the two settings.
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "both_set.mid", &both_set), "mode": "intoPattern"}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 3}));
+
+    // Staggered first notes: the channel plays from the first track's note, so the second track's
+    // expression change before its own first note moves the channel (both parts), not sets it up.
+    let staggered = Smf {
+        format: 1,
+        tracks: vec![
+            Track { name: "Pad".into(), notes: vec![note(0, 384, 60, 100, 0)], ..Track::default() },
+            Track {
+                name: "Lead".into(),
+                notes: vec![note(192, 96, 72, 100, 0)],
+                changes: vec![control(96, 0, cc::EXPRESSION, 0)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "staggered.mid", &staggered), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p.channels.iter().map(|c| (Target::ChannelVolume { channel: c.id }, vec![(0, volume), (96, 0.0)])).collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert!(p.channels.iter().all(|c| c.volume == volume), "{out}");
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    // The same with the channel's first volume and pan: they too move it where they come, from
+    // the defaults, not from the start.
+    let mut staggered = staggered.clone();
+    staggered.tracks[1].changes = vec![control(96, 0, cc::VOLUME, 64), control(96, 0, cc::PAN, 127), control(144, 0, cc::EXPRESSION, 0)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "staggered2.mid", &staggered), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| (a.target.clone(), a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>())).collect();
+    let both: Vec<_> = p
+        .channels
+        .iter()
+        .flat_map(|c| {
+            [
+                (Target::ChannelVolume { channel: c.id }, vec![(0, volume), (96, 64.0 / 127.0), (144, 0.0)]),
+                // (In levels: the centre is half way.)
+                (Target::ChannelPan { channel: c.id }, vec![(0, 0.5), (96, 1.0)]),
+            ]
+        })
+        .collect();
+    assert_eq!((p.channels.len(), curves), (2, both));
+    assert!(p.channels.iter().all(|c| c.volume == volume && c.pan == 0.0), "{out}");
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+
+    // A dense playing that mostly says the same thing again: repeats move nothing, so they are not
+    // what is thinned, and a short dip among them is kept with no warning.
+    let repeats = MAX_POINTS as u32 * 3;
+    let dip = Smf {
+        tracks: vec![Track {
+            notes: vec![note(0, 384, 60, 100, 0)],
+            changes: (1..=repeats).map(|t| control(t, 0, cc::EXPRESSION, if t == 1000 { 10 } else { 127 })).collect(),
+            ..Track::default()
+        }],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "dip.mid", &dip), "mode": "newProject"}));
+    let p = &*s.project;
+    let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+    assert_eq!(curves, [vec![(0, volume), (1000, volume * 10.0 / 127.0), (1001, volume)]], "{out}");
+    assert!(out["warnings"].as_array().is_none_or(|w| w.is_empty()), "{out}");
+    // The same where what moves is not heard: a short rise of the volume, then the expression
+    // moving on and on while the volume is down. The rise is kept, and the expression makes no
+    // point (with or without an expression of the playing before the rise).
+    for early in [false, true] {
+        let mut changes = vec![control(0, 0, cc::VOLUME, 0), control(96, 0, cc::VOLUME, 100), control(192, 0, cc::VOLUME, 0)];
+        changes.extend(early.then(|| control(50, 0, cc::EXPRESSION, 127)));
+        changes.extend((0..repeats).map(|t| control(193 + t, 0, cc::EXPRESSION, (t % 100) as i16 + 20)));
+        changes.sort_by_key(|c| c.tick);
+        let muted = Smf { tracks: vec![Track { notes: vec![note(0, 384, 60, 100, 0)], changes, ..Track::default() }], ..Smf::default() };
+        let mut s = Session::default();
+        let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "muted.mid", &muted), "mode": "newProject"}));
+        let p = &*s.project;
+        let curves: Vec<_> = p.automation.iter().map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect::<Vec<_>>()).collect();
+        assert_eq!(curves, [vec![(0, 0.0), (96, 100.0 / 127.0), (192, 0.0)]], "early {early}: {out}");
+        assert!(out["warnings"].as_array().is_none_or(|w| w.is_empty()), "{out}");
+    }
+
+    // Into one pattern, a track of two channels and a track that plays its second: the second
+    // channel's change is counted once, not once for each part that brings in its notes.
+    let multi = Smf {
+        format: 1,
+        tracks: vec![
+            Track {
+                name: "Both".into(),
+                notes: vec![note(0, 384, 60, 100, 0), note(0, 384, 64, 100, 1)],
+                changes: vec![control(96, 1, cc::VOLUME, 30)],
+                ..Track::default()
+            },
+            Track { name: "Second".into(), notes: vec![note(0, 384, 67, 100, 1)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "multi.mid", &multi), "mode": "intoPattern", "split": "byTrack"}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 1}));
+
+    // A dense playing shared by many tracks that each start at their own volume: the playing is
+    // made into lanes once, each part's curve starts at its own setting, is held to the points a
+    // clip holds, and ends where the file leaves it (silent). The modulation, which the instrument
+    // has nothing for, is counted for each part.
+    let changes = MAX_POINTS as u32 * 2 + 3;
+    let dense = Smf {
+        tracks: std::iter::once(Track {
+            name: "Mix".into(),
+            changes: (0..changes)
+                .flat_map(|i| {
+                    let expression = if i == changes - 1 { 0 } else { (i % 100) as i16 + 20 };
+                    [control(i + 1, 0, cc::EXPRESSION, expression), control(i + 1, 0, cc::MODULATION, (i % 50) as i16)]
+                })
+                .collect(),
+            ..Track::default()
+        })
+        .chain((0..40u8).map(|i| Track {
+            notes: vec![note(0, 384, 60 + i, 100, 0)],
+            changes: vec![control(0, 0, cc::VOLUME, i16::from(i) + 20)],
+            ..Track::default()
+        }))
+        .collect(),
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "dense.mid", &dense), "mode": "newProject", "split": "byTrack"}));
+    let p = &*s.project;
+    assert_eq!(p.automation.len(), 40, "{out}");
+    let mut starts = Vec::new();
+    for auto in &p.automation {
+        let last = auto.points.last().map(|pt| (pt.tick, pt.value));
+        assert!(auto.points.len() <= MAX_POINTS && last == Some((changes, 0.0)), "{} {last:?}", auto.points.len());
+        starts.push(auto.points.first().map(|pt| pt.value));
+    }
+    let own: Vec<_> = (0..40u8).map(|i| Some(f32::from(i + 20) / 127.0)).collect();
+    assert_eq!(starts, own);
+    assert!(out["warnings"].to_string().contains("and the last"), "{out}");
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 40 * changes}));
+
+    // More curves than the playlist has empty tracks: each still gets a track of its own, where it
+    // covers no other clip, the playlist growing for them.
+    let crowded = Smf {
+        tracks: (0..40u8)
+            .map(|i| Track {
+                notes: vec![note(0, 384, 60, 100, i % 15)],
+                changes: vec![control(0, i % 15, cc::VOLUME, 100), control(192, i % 15, cc::VOLUME, 50)],
+                ..Track::default()
+            })
+            .collect(),
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowded.mid", &crowded), "mode": "newProject"}));
+    let p = &*s.project;
+    assert_eq!(p.automation.len(), 40);
+    let mut used: Vec<_> = p.clips.iter().map(|c| c.track).collect();
+    used.sort_unstable();
+    used.dedup();
+    assert!(used.len() == p.clips.len() && p.tracks.len() >= 41, "{used:?}");
+
+    // Two tracks on two MIDI channels merged into one channel: it follows the channel that plays
+    // most of the notes, and the other's volume (set again as it comes in) is counted, not made a curve.
+    let file = Smf {
+        tracks: vec![
+            Track {
+                name: "A".into(),
+                notes: vec![note(0, 96, 60, 100, 0), note(96, 96, 62, 100, 0)],
+                changes: vec![control(0, 0, cc::VOLUME, 100)],
+                ..Track::default()
+            },
+            Track {
+                name: "B".into(),
+                notes: vec![note(192, 96, 64, 100, 1)],
+                changes: vec![control(0, 1, cc::VOLUME, 50), control(192, 1, cc::VOLUME, 50)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "merged.mid", &file), "mode": "newProject", "split": "single"}));
+    let p = &*s.project;
+    assert_eq!((p.channels.len(), p.automation.len()), (1, 0));
+    assert!((p.channels[0].volume - 100.0 / 127.0).abs() < 1e-6);
+    assert_eq!(out["dropped"], json!({"controller changes of MIDI channels merged into a channel that follows another's": 2}));
+
+    // It follows that channel even when it has no controllers: the other's expression, which would
+    // close the whole channel, is counted instead.
+    let mut quiet = file.clone();
+    quiet.tracks[0].changes.clear();
+    quiet.tracks[1].changes = vec![control(96, 1, cc::EXPRESSION, 0)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "quiet.mid", &quiet), "mode": "newProject", "split": "single"}));
+    assert_eq!((s.project.automation.len(), s.project.channels[0].volume), (0, Channel::default().volume));
+    assert_eq!(out["dropped"], json!({"controller changes of MIDI channels merged into a channel that follows another's": 1}));
+
+    // Two channels that say the same thing make one curve, and into a pattern each one's change is counted.
+    let mut same = file.clone();
+    same.tracks[0].changes = vec![control(0, 0, cc::EXPRESSION, 100)];
+    same.tracks[1].changes = vec![control(0, 1, cc::EXPRESSION, 100)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "same.mid", &same), "mode": "newProject", "split": "single"}));
+    assert!(out["dropped"].as_object().is_none_or(|d| d.is_empty()), "{out}");
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "same.mid", &same), "mode": "intoPattern", "split": "single"}));
+    assert_eq!(out["dropped"], json!({"controller changes a pattern has no place for": 2}));
+
+    // Merged onto an instrument the wheel moves nothing on, both channels' modulation is counted,
+    // the same as each other or not.
+    let mut wheels = file.clone();
+    wheels.tracks[0].changes = vec![control(0, 0, cc::MODULATION, 64)];
+    wheels.tracks[1].changes = vec![control(0, 1, cc::MODULATION, 64)];
+    let mut s = Session::default();
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "wheels.mid", &wheels), "mode": "newProject", "split": "single"}));
+    assert_eq!(s.project.channels[0].plugin.kind, PluginKind::Pluck);
+    assert_eq!(out["dropped"], json!({"modulation (CC 1)": 2}));
+
+    // The tracks of a format 2 file are sequences of their own: the expression of channel 1 in one
+    // is not the channel 1 that plays in another, as it would be in a format 1 file.
+    let mut sequences = Smf {
+        format: 2,
+        tracks: vec![
+            Track { name: "One".into(), notes: vec![note(0, 384, 60, 100, 0)], ..Track::default() },
+            Track { name: "Two".into(), changes: vec![control(96, 0, cc::EXPRESSION, 0)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    for (format, automated) in [(2u8, 0), (1, 1)] {
+        sequences.format = u16::from(format);
+        // (The writer writes a file of tracks as format 1: the header says which it is.)
+        let mut bytes = midi::write(&sequences);
+        bytes[9] = format;
+        let path = dir.join("sequences.mid");
+        std::fs::write(&path, bytes).unwrap();
+        let mut s = Session::default();
+        let out = run(&mut s, "file.importMidi", json!({"path": path.to_str().unwrap(), "mode": "newProject", "split": "byTrack"}));
+        assert_eq!(s.project.automation.len(), automated, "format {format}: {out}");
+        assert_eq!(out["dropped"].get("controller changes of a MIDI channel no notes are brought in for").is_some(), automated == 0, "{out}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_format_0_file_is_split_by_channel_and_any_file_as_asked() {
+    let dir = folder("format0");
+    let file = Smf {
+        format: 0,
+        tracks: vec![Track {
+            name: "Everything".into(),
+            notes: vec![note(0, 96, 48, 100, 0), note(0, 96, 72, 100, 3), note(96, 96, 74, 100, 3), note(0, 24, 38, 100, DRUMS)],
+            changes: vec![set(0, 3, What::Program, 40), set(0, 0, What::Program, 4)],
+            ..Track::default()
+        }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "zero.mid", &file);
+    let import = |split: Value| {
+        let mut s = Session::default();
+        run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject", "split": split}));
+        let channels: Vec<_> = s.project.channels.iter().map(|c| (c.name.clone(), c.plugin.kind)).collect();
+        (channels, (0..s.project.channels.len()).map(|ch| notes_of(&s, 0, ch).len()).collect::<Vec<_>>())
+    };
+    let named = |names: &[(&str, PluginKind)]| names.iter().map(|(name, kind)| (name.to_string(), *kind)).collect::<Vec<_>>();
+    // One track of three channels: a channel each, the drums on the Drum Machine.
+    let by_channel = (named(&[("Channel 1", PluginKind::Fm), ("Channel 4", PluginKind::Strings), ("Drums", PluginKind::DrumMachine)]), vec![1, 2, 1]);
+    assert_eq!(import(Value::Null), by_channel);
+    assert_eq!(import(json!("byChannel")), by_channel);
+    // By track it is one channel under the track's name; merged, one under the file's.
+    assert_eq!(import(json!("byTrack")), (named(&[("Everything", PluginKind::Fm)]), vec![4]));
+    assert_eq!(import(json!("single")), (named(&[("zero", PluginKind::Fm)]), vec![4]));
+
+    // A format 1 file by channel: tracks that share a channel share a channel of the project, named after neither.
+    let mut two = song();
+    two.tracks[1].notes.iter_mut().for_each(|n| n.channel = 0);
+    let mut s = Session::default();
+    run(&mut s, "file.importMidi", json!({"path": saved(&dir, "one.mid", &two), "mode": "newProject", "split": "byChannel"}));
+    assert_eq!(s.project.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Channel 1", "Drums"]);
+    assert_eq!(notes_of(&s, 0, 0).len(), 6);
+    assert!(s.execute("file.importMidi", &json!({"path": path, "split": "sideways"})).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn notes_are_cut_into_patterns_by_bars_or_markers_and_placed_where_asked() {
+    let dir = folder("patterns");
+    // Bars 1, 3 and 5 hold the same riff, bar 2 another, bar 4 nothing.
+    let riff = |bar: u32, key: u8| [note(bar * 384 + 10, 96, key, 100, 0), note(bar * 384 + 205, 48, key + 7, 100, 0)];
+    let file = Smf {
+        markers: vec![marker(0, "A"), marker(384, "B"), marker(1536, "")],
+        tracks: vec![Track { name: "Riff".into(), notes: [riff(0, 60), riff(1, 62), riff(2, 60), riff(4, 60)].concat(), ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "riffs.mid", &file);
+    let mut s = Session::default();
+    let before = (s.project.channels.len(), s.project.patterns.len(), s.project.tempo);
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "patterns": "perBars(1)", "tempo": false, "quantize": 12}));
+    // Appended: the project keeps what it had, its tempo too.
+    assert_eq!((out["channels"].clone(), out["patterns"].clone(), s.project.tempo), (json!([before.0]), json!([before.1, before.1 + 1]), before.2));
+    let clips: Vec<_> = s.project.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
+    let (first, second) = (ClipSource::Pattern { index: 1 }, ClipSource::Pattern { index: 2 });
+    assert_eq!(clips, [(0, 0, 384, first.clone()), (0, 384, 384, second), (0, 768, 384, first.clone()), (0, 1536, 384, first)]);
+    assert_eq!(s.project.patterns.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Pattern 1", "riffs 1", "riffs 2"]);
+    // Starts are on the grid asked for (10 → 12, 205 → 204), inside their bar.
+    assert_eq!(
+        (notes_of(&s, 1, before.0), notes_of(&s, 2, before.0)),
+        (vec![(12, 96, 60, 100), (204, 48, 67, 100)], vec![(12, 96, 62, 100), (204, 48, 69, 100)])
+    );
+    assert_eq!(s.pattern, 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((s.project.channels.len(), s.project.patterns.len(), s.project.clips.len()), (before.0, before.1, 0), "one step undoes the import");
+
+    // By markers, at bar 3 of playlist track 5: a pattern from each marker to the next, named after
+    // it. (The stretch after the third marker holds the first one's notes, and plays its pattern.)
+    s.edit().tempo = 150.0;
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "patterns": "byMarkers", "tick": 768, "track": 5}));
+    let clips: Vec<_> = s.project.clips.iter().map(|c| (c.track, c.start, c.len, c.source.clone())).collect();
+    let (a, b) = (ClipSource::Pattern { index: 1 }, ClipSource::Pattern { index: 2 });
+    assert_eq!((clips, &out["clips"]), (vec![(5, 768, 384, a.clone()), (5, 1152, 1152, b), (5, 2304, 384, a)], &json!(3)));
+    assert_eq!(s.project.patterns.iter().skip(1).map(|p| p.name.as_str()).collect::<Vec<_>>(), ["A", "B"]);
+    assert_eq!(s.project.markers.iter().map(|m| (m.tick, m.name.as_str())).collect::<Vec<_>>(), [(768, "A"), (1152, "B"), (2304, "Marker")]);
+    // The file has no tempo: added to a project, it leaves the project at its own. A new project
+    // for it plays at 120, as the file does on its own.
+    assert_eq!((s.project.tempo, &out["bpm"], &out["tempo_changes"]), (150.0, &json!(150.0), &json!(0)), "a file with no tempo keeps the project's");
+    let mut new = Session::default();
+    new.edit().tempo = 150.0;
+    let out = run(&mut new, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    assert_eq!((new.project.tempo, &out["bpm"]), (120.0, &json!(120.0)), "a new project for a file with no tempo is at 120");
+    // A file with a tempo brings it to a project it is added to, unless told not to.
+    let timed = saved(&dir, "timed.mid", &Smf { tempos: vec![Tempo { tick: 0, bpm: 90.0 }], ..file.clone() });
+    run(&mut s, "file.importMidi", json!({"path": timed, "tempo": false}));
+    assert_eq!(s.project.tempo, 150.0, "told not to, the project keeps its tempo");
+    run(&mut s, "file.importMidi", json!({"path": timed}));
+    assert_eq!(s.project.tempo, 90.0, "an appended file brings its tempo");
+    s.edit().tempo = 150.0;
+
+    // A file without markers, and one that would be cut into more patterns than are made: one pattern.
+    let plain = saved(&dir, "plain.mid", &Smf { markers: Vec::new(), ..file.clone() });
+    let out = run(&mut s, "file.importMidi", json!({"path": plain, "patterns": "byMarkers"}));
+    assert!(out["patterns"].as_array().unwrap().len() == 1 && out["warnings"][0].as_str().unwrap().contains("no markers"), "{out}");
+    let long = Smf {
+        tracks: vec![Track { notes: (0..2000).map(|bar| note(bar * 384, 96, 60 + (bar % 12) as u8, 100, 0)).collect(), ..Track::default() }],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "long.mid", &long), "patterns": "perBars", "bars": 1}));
+    assert!(out["patterns"].as_array().unwrap().len() == 1 && out["warnings"][0].as_str().unwrap().contains("one pattern"), "{out}");
+    for bad in [json!({"patterns": "perBars(x)"}), json!({"patterns": "each"}), json!({"mode": "over"}), json!({"track": -1})] {
+        let mut p = bad.clone();
+        p["path"] = json!(path);
+        assert!(s.execute("file.importMidi", &p).is_err(), "{bad}");
+    }
+    sound(&s);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_goes_into_the_pattern_of_one_channel_whole_or_one_part_of_it() {
+    let dir = folder("into");
+    let path = saved(&dir, "song.mid", &song());
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "triple-osc"}));
+    run(&mut s, "channel.add", json!({"kind": "drum-machine"}));
+    let before = (s.project.channels.len(), s.project.patterns.len(), s.project.tempo, s.project.beats_per_bar);
+    // The bass alone, into the synth, a bar in.
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": 4, "part": 0, "tick": 384}));
+    assert_eq!((notes_of(&s, 0, 4), &out["indexes"]), (vec![(384, 96, 36, 100), (480, 48, 38, 64), (960, 192, 36, 127)], &json!([0, 1, 2])));
+    // The drums into a Drum Machine land on its pieces; everything, merged, into the selected channel with its own keys.
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": 5, "part": 2}));
+    assert_eq!(notes_of(&s, 0, 5), [(0, 24, 60, 110), (48, 24, 62, 90), (96, 24, 61, 100)]);
+    run(&mut s, "channel.select", json!({"channel": 4}));
+    assert_eq!(run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern"}))["notes"], 10);
+    assert_eq!(notes_of(&s, 0, 4).len(), 13);
+    // Nothing else of the project moved: no channel, pattern, clip, marker, tempo or signature.
+    let p = &s.project;
+    assert_eq!(
+        (p.channels.len(), p.patterns.len(), p.tempo, p.beats_per_bar, p.clips.len(), p.markers.len()),
+        (before.0, before.1, before.2, before.3, 0, 0)
+    );
+    for bad in [json!({"part": 3}), json!({"channel": 99}), json!({"pattern": 99})] {
+        let mut p = bad.clone();
+        (p["path"], p["mode"]) = (json!(path), json!("intoPattern"));
+        assert!(s.execute("file.importMidi", &p).is_err(), "{bad}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_soundfont_plays_the_file_on_the_presets_of_its_programs() {
+    let dir = folder("font");
+    let path = saved(&dir, "song.mid", &song());
+    let mut s = Session::default();
+    let preset = |bank, program| Preset { name: format!("{bank}:{program}"), bank, program, regions: Vec::new() };
+    s.add_soundfont("gm.sf2", SoundFont { name: "GM".into(), presets: vec![preset(0, 0), preset(0, 33), preset(128, 0)], ..SoundFont::default() });
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject", "soundfont": "gm.sf2"}));
+    let channels: Vec<_> = s.project.channels.iter().map(|c| (c.plugin.kind, c.plugin.sample.as_str(), c.plugin.get(soundfont::PRESET))).collect();
+    // The bass on its program, the pad (which the font lacks) on the first of its bank, the drums on the percussion bank.
+    let font = |preset: f32| (PluginKind::SoundFont, "gm.sf2", preset);
+    assert_eq!((channels, &out["dropped"]["programs the SoundFont has no preset for"]), (vec![font(1.0), font(0.0), font(2.0)], &json!(1)));
+    // The font plays percussion by its own keys: none is moved, none dropped.
+    assert_eq!(notes_of(&s, 0, 2).iter().map(|n| n.2).collect::<Vec<_>>(), [36, 42, 38, 82]);
+    assert!(s.soundfont("gm.sf2").is_some(), "a new project keeps the font it plays");
+    let missing = s.execute("file.importMidi", &json!({"path": path, "soundfont": dir.join("none.sf2").to_str().unwrap()}));
+    assert!(matches!(missing, Err(Error::Io(why)) if why.contains("none.sf2")));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn hostile_and_huge_files_are_errors_or_bounded_imports() {
+    let dir = folder("hostile");
+    let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let mut s = Session::default();
+    let before = s.project.clone();
+    // Not a file of this kind, one without a note, one that is not there, one too large to be music.
+    std::fs::write(at("junk.mid"), b"MThd junk").unwrap();
+    saved(&dir, "empty.mid", &Smf { tracks: vec![Track { changes: vec![set(0, 0, What::Program, 1)], ..Track::default() }], ..Smf::default() });
+    std::fs::File::create(at("vast.mid")).unwrap().set_len(MAX_FILE + 1).unwrap();
+    for (name, why) in [("junk.mid", "truncated"), ("empty.mid", "no notes"), ("nope.mid", ""), ("vast.mid", "MB")] {
+        for id in ["file.importMidi", "file.midiInfo", "view.midiImport"] {
+            let failed = s.execute(id, &json!({"path": at(name), "mode": "newProject"}));
+            // (A file without notes still has a summary.)
+            assert!(
+                matches!(&failed, Err(Error::Io(text)) if text.contains(why)) || (name == "empty.mid" && id == "file.midiInfo"),
+                "{id} {name}: {failed:?}"
+            );
+        }
+    }
+    assert!(std::sync::Arc::ptr_eq(&before, &s.project) && s.view.midi_import.is_none() && !s.can_undo());
+
+    // Deltas of the largest size: every tick is past the end of time, and stays inside it.
+    let far = [0xFF, 0xFF, 0xFF, 0x7F];
+    let body: Vec<u8> = (0..40u8)
+        .flat_map(|i| {
+            [
+                &far[..],
+                &[0x90, 40 + i, 100],
+                &far[..],
+                &[0x80, 40 + i, 0],
+                &far[..],
+                &[0xFF, 0x06, 0x01, b'm'],
+                &far[..],
+                &[0xFF, 0x51, 0x03, 0, 0, 1 + i],
+            ]
+            .concat()
+        })
+        .collect();
+    let mut file = b"MThd\0\0\0\x06\0\x01\0\x01\0\x01MTrk".to_vec();
+    file.extend((body.len() as u32).to_be_bytes());
+    file.extend(body);
+    std::fs::write(at("far.mid"), &file).unwrap();
+    for options in [
+        json!({"mode": "newProject", "patterns": "perBars(1)"}),
+        json!({"patterns": "byMarkers", "tick": 4_000_000_000u32}),
+        json!({"mode": "intoPattern"}),
+    ] {
+        let mut p = options.clone();
+        p["path"] = json!(at("far.mid"));
+        let out = run(&mut s, "file.importMidi", p);
+        sound(&s);
+        assert!(s.project.patterns.len() < 50 && s.project.markers.len() <= 2 * MAX_MARKERS, "{options}: {out}");
+    }
+
+    // More tracks than become channels, and more notes than one import brings in.
+    let many = Smf { tracks: (0..300).map(|i| Track { notes: vec![note(i, 10, 60, 100, 0)], ..Track::default() }).collect(), ..Smf::default() };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "many.mid", &many), "mode": "newProject"}));
+    assert_eq!(
+        (s.project.channels.len(), &out["notes"], &out["dropped"]),
+        (MAX_PARTS, &json!(MAX_PARTS), &json!({"notes of tracks past the most that become channels": 44}))
+    );
+    let crowd = Smf {
+        tracks: vec![Track { notes: (0..MAX_NOTES as u32 + 7).map(|i| note(i, 1, (i % 128) as u8, 100, 0)).collect(), ..Track::default() }],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd.mid", &crowd), "mode": "newProject"}));
+    assert_eq!((&out["notes"], &out["dropped"]), (&json!(MAX_NOTES), &json!({"notes past the most one import brings in": 7})));
+    // Merged, the channel whose notes are cut off leads by the notes brought in, not by those of
+    // the file: the two tie, and the first, which has no controllers, is followed.
+    let half = MAX_NOTES as u32 / 2;
+    let crowd = Smf {
+        tracks: vec![
+            Track { notes: (0..half).map(|i| note(i, 1, 60, 100, 0)).collect(), ..Track::default() },
+            Track {
+                notes: (0..=half).map(|i| note(i, 1, 64, 100, 1)).collect(),
+                changes: vec![set(0, 1, What::Control(cc::EXPRESSION), 0)],
+                ..Track::default()
+            },
+        ],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd2.mid", &crowd), "mode": "newProject", "split": "single"}));
+    assert_eq!((s.project.automation.len(), s.project.channels[0].volume), (0, Channel::default().volume), "{out}");
+    assert_eq!(out["dropped"]["controller changes of MIDI channels merged into a channel that follows another's"], json!(1));
+    // A channel none of whose notes are brought in is counted even when it says what the followed one says.
+    let crowd = Smf {
+        tracks: vec![
+            Track {
+                notes: (0..MAX_NOTES as u32).map(|i| note(i, 1, 60, 100, 0)).collect(),
+                changes: vec![set(0, 0, What::Control(cc::EXPRESSION), 100)],
+                ..Track::default()
+            },
+            Track { notes: vec![note(0, 1, 64, 100, 1)], changes: vec![set(0, 1, What::Control(cc::EXPRESSION), 100)], ..Track::default() },
+        ],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd3.mid", &crowd), "mode": "newProject", "split": "single"}));
+    assert_eq!(out["dropped"]["controller changes of a MIDI channel no notes are brought in for"], json!(1), "{out}");
+
+    // By track, a track whose notes are all cut off, or one past the most that become channels,
+    // takes its controllers with it: they are counted.
+    let mut cut = crowd.clone();
+    cut.tracks[1].changes = vec![set(0, 1, What::Control(cc::VOLUME), 30)];
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "crowd4.mid", &cut), "mode": "newProject", "split": "byTrack"}));
+    assert_eq!(
+        (s.project.channels.len(), &out["dropped"]["controller changes of a MIDI channel no notes are brought in for"]),
+        (1, &json!(1)),
+        "{out}"
+    );
+    let many = Smf {
+        tracks: (0..MAX_PARTS as u32 + 1)
+            .map(|i| Track {
+                notes: vec![note(i, 10, 60, 100, (i % 15) as u8 + u8::from(i % 15 >= 9))],
+                changes: vec![set(0, (i % 15) as u8 + u8::from(i % 15 >= 9), What::Control(cc::PAN), 0)],
+                ..Track::default()
+            })
+            .collect(),
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "many2.mid", &many), "mode": "newProject"}));
+    assert_eq!(out["dropped"]["notes of tracks past the most that become channels"], json!(1), "{out}");
+    // The last track's pan goes to the tracks that play its channel and set their own: it is counted.
+    assert_eq!(out["dropped"]["controller changes on other tracks of a MIDI channel whose tracks set their own"], json!(1), "{out}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn the_dialog_opens_on_a_file_keeps_its_options_and_imports_at_once_when_there_is_nothing_to_choose() {
+    let dir = folder("dialog");
+    let path = saved(&dir, "song.mid", &song());
+    let mut s = Session::default();
+    let info = run(&mut s, "file.midiInfo", json!({"path": path}));
+    assert_eq!(info["summary"], "song.mid · 3 tracks · 10 notes · 0:08 · 120 BPM, 2 changes · 3/4");
+    assert_eq!(
+        (&info["tracks"][2], &info["signature"], &info["markers"]),
+        (&json!({"name": "", "notes": 4, "channels": [10]}), &json!("3/4"), &json!(2))
+    );
+    assert!((info["seconds"].as_f64().unwrap() - 8.8).abs() < 1e-9, "{info}");
+
+    let opened = run(&mut s, "view.midiImport", json!({"path": path, "mode": "newProject", "choose": true}));
+    assert_eq!(opened["parts"], json!(["Bass", "Pad", "Drums"]));
+    let shown = s.view.midi_import.clone().unwrap();
+    assert_eq!(
+        (shown.path.as_str(), shown.options.mode, shown.summary.as_str()),
+        (path.as_str(), Mode::NewProject, info["summary"].as_str().unwrap())
+    );
+    // Options given later are laid over the ones it is open on; a part the new split has not is let go.
+    run(&mut s, "view.midiImport", json!({"part": 2, "patterns": "perBars(8)"}));
+    let merged = run(&mut s, "view.midiImport", json!({"split": "single"}));
+    let shown = s.view.midi_import.clone().unwrap();
+    assert_eq!(
+        (&merged["parts"], shown.options.mode, shown.options.patterns, shown.options.bars, shown.options.part),
+        (&json!(["song"]), Mode::NewProject, Patterns::PerBars, 8, None)
+    );
+    // The options are the parameters of the import, as the dialog passes them on.
+    assert_eq!(ImportOptions::default().with(&json!(shown.options)).unwrap(), shown.options);
+    assert!(!s.can_undo() && s.project.channels.len() == 4, "opening the dialog imports nothing");
+    assert_eq!(run(&mut s, "view.midiImport", json!({"open": false}))["open"], false);
+    assert!(s.view.midi_import.is_none() && s.execute("view.midiImport", &json!({})).is_err());
+
+    // A file of one part dropped on a pattern goes in at once.
+    let one = saved(&dir, "one.mid", &Smf { tracks: vec![song().tracks.swap_remove(0)], ..song() });
+    let out = run(&mut s, "view.midiImport", json!({"path": one, "mode": "intoPattern", "channel": 1, "choose": true}));
+    assert_eq!((&out["notes"], notes_of(&s, 0, 1).len(), s.view.midi_import.is_none(), s.can_undo()), (&json!(3), 3, true, true));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn programs_and_drum_keys_come_back_as_they_went() {
+    // Every instrument a program stands for is read back from that program; every piece of the kit from its key.
+    for kind in PluginKind::ALL {
+        assert!(program_of(*kind).is_none_or(|program| instrument(program) == *kind), "{kind:?}");
+    }
+    assert!((0..=127).all(|program| instrument(program).is_generator()));
+    for (piece, key) in KIT_KEYS.iter().enumerate() {
+        assert_eq!(kit_piece(*key), Some(piece as u8), "{}", drum_machine::PIECES[piece]);
+    }
+    assert!(DRUM_KEYS.iter().all(|key| kit_piece(*key).is_some()) && kit_piece(82).is_none());
+}
+
+/// A project that says something about every rule of the export.
+fn written() -> Session {
+    let mut p = Project { tempo: 120.0, swing: 1.0, ..Project::default() };
+    let synth = |name: &str, settings: ChannelSettings| Channel {
+        name: name.into(),
+        plugin: Plugin::new(PluginKind::TripleOsc),
+        settings,
+        ..Channel::default()
+    };
+    let layer = p.add_channel(Channel { volume: 1.0, pan: 1.0, ..synth("Layer", ChannelSettings::default()) }).unwrap();
+    let layer_id = p.channels[layer].id;
+    // Two echoes a step apart at half the level each, an octave up, and a layer under it.
+    let echo =
+        ChannelSettings { echoes: 2.0, echo_time: 4.0, echo_feedback: 0.5, echo_pitch: 12.0, layer: vec![layer_id], ..ChannelSettings::default() };
+    let echoed = p.add_channel(synth("Echo", echo)).unwrap();
+    let arp = p.add_channel(synth("Arp", ChannelSettings { arp: 1.0, arp_rate: 4.0, arp_gate: 0.5, ..ChannelSettings::default() })).unwrap();
+    let silent = p.add_channel(Channel { muted: true, ..synth("Silent", ChannelSettings::default()) }).unwrap();
+    let ids: Vec<u32> = p.channels.iter().map(|c| c.id).collect();
+    let n = |start: u32, len: u32, key: u8| Note { start, len, key, vel: 1.0, ..Note::default() };
+    let pattern = &mut p.patterns[0];
+    // The kick on the first step and (swung) the second; a clap that is muted.
+    pattern.notes.insert(ids[0], vec![n(0, 24, 60), n(24, 24, 60)]);
+    pattern.notes.insert(ids[1], vec![Note { muted: true, ..n(0, 24, 60) }]);
+    pattern.notes.insert(ids[echoed], vec![n(0, 24, 60), Note { slide: true, ..n(48, 24, 64) }, Note { pan: 0.5, fine: 10.0, ..n(96, 24, 62) }]);
+    pattern.notes.insert(ids[arp], vec![n(192, 72, 60), n(192, 72, 64)]);
+    pattern.notes.insert(ids[silent], vec![n(0, 96, 50)]);
+    Session::new(p)
+}
+
+#[test]
+fn the_signatures_of_a_song_go_out_and_come_back() {
+    let dir = folder("signatures");
+    let mut s = Session::default();
+    run(&mut s, "channel.fillSteps", json!({"every": 4}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 3840}));
+    run(&mut s, "marker.add", json!({"tick": 384, "name": "Verse"}));
+    for (bar, name) in [(3, "3/4"), (5, "7/8"), (7, "4/4")] {
+        run(&mut s, "marker.signature", json!({"bar": bar, "name": name}));
+    }
+    let sections = |s: &Session| s.project.bars().sections().map(|s| (s.tick, s.beats, s.unit)).collect::<Vec<_>>();
+    let was = sections(&s);
+    assert_eq!(was, [(0, 4, 4), (768, 3, 4), (1344, 7, 8), (2016, 4, 4)]);
+    // Every signature is a Time Signature event at its bar line, and none is a marker of the file's.
+    let path = dir.join("out.mid").to_str().unwrap().to_string();
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(smf.time_signatures.iter().map(|t| (t.tick, u32::from(t.beats), t.unit)).collect::<Vec<_>>(), was);
+    assert_eq!(smf.markers, [marker(384, "Verse")]);
+    // A pattern is written in the project's own.
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    assert_eq!(midi::read(&std::fs::read(&path).unwrap()).unwrap().time_signatures, [TimeSignature { tick: 0, beats: 4, unit: 4 }]);
+    // Read back, the changes are signature markers again, with no warning about them.
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    assert_eq!(sections(&s), was);
+    assert_eq!(
+        s.project.markers.iter().filter(|m| m.kind == MarkerKind::Signature).map(|m| m.name.as_str()).collect::<Vec<_>>(),
+        ["3/4", "7/8", "4/4"]
+    );
+    assert!(!out["warnings"].to_string().contains("signature"), "{out}");
+    sound(&s);
+    // A change the file makes inside a bar counts from the next bar line; one that is no signature a project keeps is dropped and said.
+    let odd = Smf {
+        ppq: 96,
+        time_signatures: vec![
+            TimeSignature { tick: 0, beats: 4, unit: 4 },
+            TimeSignature { tick: 400, beats: 5, unit: 8 },
+            TimeSignature { tick: 1000, beats: 3, unit: 64 },
+        ],
+        tracks: vec![Track { notes: vec![note(0, 96, 60, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let out = run(&mut s, "file.importMidi", json!({"path": saved(&dir, "odd.mid", &odd), "mode": "newProject"}));
+    assert_eq!((sections(&s), &out["dropped"]["time signatures a project cannot keep"]), (vec![(0, 4, 4), (768, 5, 8)], &json!(1)));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn an_export_writes_what_is_written_or_what_is_heard() {
+    let dir = folder("export");
+    let path = dir.join("out.mid").to_str().unwrap().to_string();
+    let mut s = written();
+    let read = |s: &mut Session, options: Value| {
+        let mut p = options;
+        p["path"] = json!(path);
+        let out = run(s, "file.exportMidi", p);
+        (out, midi::read(&std::fs::read(&path).unwrap()).unwrap())
+    };
+    let notes = |track: &Track| track.notes.iter().map(|n| (n.start, n.len, n.key, n.vel)).collect::<Vec<_>>();
+    let names = |smf: &Smf| smf.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+
+    // As written: every channel with notes that a file can hold, each note where and as long as it is.
+    let (out, smf) = read(&mut s, json!({"what": "pattern"}));
+    assert_eq!(names(&smf), ["Kick", "Echo", "Arp", "Silent"]);
+    assert_eq!(notes(&smf.tracks[0]), [(0, 24, 36, 127), (24, 24, 36, 127)]);
+    assert_eq!(notes(&smf.tracks[1]), [(0, 24, 60, 127), (96, 24, 62, 127)]);
+    assert_eq!(notes(&smf.tracks[2]), [(192, 72, 60, 127), (192, 72, 64, 127)]);
+    assert_eq!(out["dropped"], json!({"muted notes": 1, "slide notes": 1, "note pans": 1, "note fine pitches": 1}));
+    assert_eq!(
+        (&out["tracks"], &out["notes"], smf.format, smf.tempo(), &smf.time_signatures[0]),
+        (&json!(4), &json!(7), 1, 120.0, &TimeSignature { tick: 0, beats: 4, unit: 4 })
+    );
+    // Drums are on the tenth channel, the synths on the others in turn, each with its level, pan and a program of its family.
+    assert_eq!(smf.tracks.iter().map(|t| t.notes[0].channel).collect::<Vec<_>>(), [DRUMS, 1, 2, 3]);
+    let setup = |track: &Track| track.changes.iter().map(|c| (c.what, c.value)).collect::<Vec<_>>();
+    assert_eq!(setup(&smf.tracks[1]), [(What::Program, 80), (What::Control(cc::VOLUME), 99), (What::Control(cc::PAN), 64)]);
+    assert_eq!(setup(&smf.tracks[0]), [(What::Control(cc::VOLUME), 99), (What::Control(cc::PAN), 64)]);
+
+    // As heard: the swung kick, the echoes, the layer's copy of them, the arpeggio played out, and no silent channel.
+    let (out, smf) = read(&mut s, json!({"what": "pattern", "expand": true}));
+    assert_eq!(names(&smf), ["Kick", "Layer", "Echo", "Arp"]);
+    assert_eq!(notes(&smf.tracks[0]), [(0, 24, 36, 127), (32, 24, 36, 127)]);
+    let echoes = [(0, 24, 60, 127), (24, 24, 72, 64), (48, 24, 84, 32), (96, 24, 62, 127), (120, 24, 74, 64), (144, 24, 86, 32)];
+    assert_eq!(notes(&smf.tracks[2]), echoes);
+    assert_eq!(notes(&smf.tracks[1]), [(0, 24, 60, 127), (96, 24, 62, 127)], "the layer plays the notes, not the echoes");
+    assert_eq!(notes(&smf.tracks[3]), [(192, 12, 60, 127), (216, 12, 64, 127), (240, 12, 60, 127)]);
+    assert_eq!(
+        (setup(&smf.tracks[1]), &out["dropped"]["slide notes"]),
+        (vec![(What::Program, 80), (What::Control(cc::VOLUME), 127), (What::Control(cc::PAN), 127)], &json!(1))
+    );
+
+    // One track for all: a format 0 file. The song: nothing, with no clips.
+    let (out, smf) = read(&mut s, json!({"what": "pattern", "split": "single"}));
+    assert_eq!((smf.format, smf.tracks.len(), smf.tracks[0].notes.len(), &out["tracks"]), (0, 1, 7, &json!(4)));
+    assert_eq!(read(&mut s, json!({"what": "song"})).0["notes"], 0);
+    // file.export, the export dialog's command, takes both as options of its own: the same file.
+    for (expand, one_track) in [(false, false), (true, false), (false, true), (true, true)] {
+        run(&mut s, "file.export", json!({"path": path, "format": "midi", "mode": "pattern", "expand": expand, "one_track": one_track}));
+        let exported = std::fs::read(&path).unwrap();
+        read(&mut s, json!({"what": "pattern", "expand": expand, "split": if one_track { "single" } else { "byChannel" }}));
+        assert!(std::fs::read(&path).unwrap() == exported, "expand {expand}, one track {one_track}");
+    }
+    for bad in [json!({"what": "loop"}), json!({"split": "tracks"}), json!({})] {
+        assert!(s.execute("file.exportMidi", &bad).is_err() || bad.get("path").is_some(), "{bad}");
+    }
+
+    // The song walks the playlist: a clip plays the notes that start inside it, where it lies; a
+    // muted clip and a muted track play nothing. Markers and the tempo curve go along.
+    let of = ClipSource::Pattern { index: 0 };
+    let p = s.edit();
+    p.clips = vec![
+        clip(0, 384, 96, of.clone()),
+        Clip { offset: 96, ..clip(1, 960, 384, of.clone()) },
+        Clip { muted: true, ..clip(2, 0, 384, of.clone()) },
+        clip(3, 0, 384, of),
+    ];
+    p.tracks[3].muted = true;
+    run(&mut s, "marker.add", json!({"tick": 384, "name": "Drop"}));
+    let level = |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0);
+    run(
+        &mut s,
+        "automation.add",
+        json!({"target": {"type": "tempo"}, "points": [[0, level(120.0)], [384, level(120.0)], [768, level(168.0)]], "place": true}),
+    );
+    let (out, smf) = read(&mut s, json!({}));
+    // The first clip is cut to its first beat; the second starts a beat into the pattern.
+    assert_eq!(notes(&smf.tracks[0]), [(384, 24, 36, 127), (408, 24, 36, 127)]);
+    assert_eq!(notes(&smf.tracks[1]), [(384, 24, 60, 127), (960, 24, 62, 127)]);
+    assert_eq!((notes(&smf.tracks[2]), notes(&smf.tracks[3])), (vec![(1056, 72, 60, 127), (1056, 72, 64, 127)], vec![(384, 96, 50, 127)]));
+    assert_eq!(smf.markers, [marker(384, "Drop")]);
+    // The ramp from 120 to 168 over a bar is read every 12 ticks: 1.5 BPM a step.
+    assert!(out["tempo_changes"].as_u64().unwrap() >= 31 && smf.tempos[1].tick == 396, "{out}");
+    assert!(smf.tempos.windows(2).take(31).all(|w| (w[1].bpm - w[0].bpm - 1.5).abs() < 1e-3), "{:?}", smf.tempos);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_piano_roll_exports_its_own_score_alone() {
+    let dir = folder("channel");
+    let path = dir.join("melody.mid").to_str().unwrap().to_string();
+    let mut p = Project::default();
+    let synth = |name: &str| Channel { name: name.into(), plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+    let bass = p.add_channel(synth("Bass")).unwrap();
+    // Fifteen melodic MIDI channels later, the melody uses the same MIDI channel as the bass.
+    for _ in 0..14 {
+        p.add_channel(synth("Unused")).unwrap();
+    }
+    let melody = p.add_channel(synth("Melody")).unwrap();
+    let n = |start: u32, len: u32, key: u8, vel: u8| Note { start, len, key, vel: f32::from(vel) / 127.0, ..Note::default() };
+    p.patterns[0].notes.insert(p.channels[bass].id, vec![n(0, 96, 36, 120), n(96, 96, 43, 110)]);
+    // The melody waits a beat and a step before it starts.
+    p.patterns[0].notes.insert(p.channels[melody].id, vec![n(120, 48, 72, 90), n(168, 24, 74, 64), n(288, 96, 76, 127)]);
+    p.patterns.push(Pattern::default());
+    let mut s = Session::new(p);
+    s.channel = melody;
+    let source = s.project.patterns[0].clone();
+
+    let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "channel"}));
+    assert_eq!((&out["tracks"], &out["notes"]), (&json!(1), &json!(3)));
+    assert_eq!(out["warnings"], json!([]));
+    assert_eq!(s.project.patterns[0], source, "the source pattern is left as it was");
+    // Back into an empty pattern: the melody, rest and all, and nothing of the bass.
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "pattern": 1, "channel": melody}));
+    assert_eq!(notes_of(&s, 1, melody), notes_of(&s, 0, melody));
+    assert_eq!(notes_of(&s, 1, melody)[0], (120, 48, 72, 90));
+    assert!(notes_of(&s, 1, bass).is_empty());
+
+    let both = run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    assert!(both["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("share")));
+
+    // Another channel by its index; one that is not there is an error.
+    assert_eq!(run(&mut s, "file.exportMidi", json!({"path": path, "what": "channel", "channel": bass}))["notes"], 2);
+    assert!(s.execute("file.exportMidi", &json!({"path": path, "what": "channel", "channel": 99})).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_drum_score_returns_to_the_piano_roll_at_its_written_pitches() {
+    let dir = folder("drum-score");
+    let path = dir.join("score.mid");
+    for kind in [PluginKind::DrumSynth, PluginKind::DrumMachine, PluginKind::DrumPads] {
+        let mut s = Session::default();
+        let ch = s.edit().add_channel(Channel { plugin: Plugin::new(kind), ..Channel::default() }).unwrap();
+        s.channel = ch;
+        for (start, key) in [(120, 60), (168, 64)] {
+            run(&mut s, "note.add", json!({"start": start, "key": key, "len": 24}));
+        }
+        s.edit().patterns.push(Pattern::default());
+        run(&mut s, "file.exportMidi", json!({"what": "channel", "path": path}));
+        run(&mut s, "file.importMidi", json!({"mode": "intoPattern", "pattern": 1, "path": path}));
+        assert_eq!(notes_of(&s, 1, ch), notes_of(&s, 0, ch), "{kind:?}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn deeply_nested_score_notes_use_another_track_when_the_midi_channels_run_out() {
+    let dir = folder("nested-score");
+    let path = dir.join("score.mid");
+    for kind in [PluginKind::TripleOsc, PluginKind::DrumSynth] {
+        let mut s = Session::default();
+        let ch = s.edit().add_channel(Channel { plugin: Plugin::new(kind), ..Channel::default() }).unwrap();
+        let id = s.project.channels[ch].id;
+        let score = (0..16).map(|i| Note { key: 36, start: 120 + i, len: 40 - 2 * i, vel: 1.0, ..Note::default() }).collect();
+        s.edit().patterns[0].notes.insert(id, score);
+        s.edit().patterns.push(Pattern::default());
+        s.channel = ch;
+        let out = run(&mut s, "file.exportMidi", json!({"what": "channel", "path": path}));
+        assert_eq!(out["tracks"], 2);
+        assert_eq!(out["warnings"], json!([]));
+        // A single-track request cannot represent this score. The file already saved still imports.
+        assert!(s.execute("file.exportMidi", &json!({"what": "channel", "path": path, "split": "single"})).is_err());
+        run(&mut s, "file.importMidi", json!({"mode": "intoPattern", "pattern": 1, "path": path}));
+        assert_eq!(notes_of(&s, 1, ch), notes_of(&s, 0, ch));
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// What a file holds of the song, for every channel: (start, length, key, velocity) in order.
+fn song_notes(p: &Project) -> Vec<Vec<(u32, u32, u8, u8)>> {
+    let lists = p.channels.iter().map(|ch| {
+        let mut notes: Vec<_> = (p.clips.iter().filter(|c| plays(p, c)))
+            .filter_map(|c| match c.source {
+                ClipSource::Pattern { index } => Some((c, p.patterns[index].notes.get(&ch.id)?)),
+                _ => None,
+            })
+            .flat_map(|(c, notes)| {
+                notes.iter().filter(move |n| !n.muted && !n.slide && n.start >= c.offset && n.start < c.offset + c.len).map(move |n| (c, n))
+            })
+            .map(|(c, n)| (n.start + c.start - c.offset, n.len, file_key(&ch.plugin, n.key), (n.vel * 127.0).round().clamp(1.0, 127.0) as u8))
+            .collect();
+        notes.sort_unstable();
+        notes
+    });
+    lists.collect()
+}
+
+#[test]
+fn the_demo_songs_come_back_from_a_file_note_for_note_with_their_tempo_map() {
+    let dir = folder("round");
+    for demo in crate::songs::DEMOS {
+        let path = dir.join(format!("{}.mid", demo.id)).to_str().unwrap().to_string();
+        let mut s = Session::default();
+        run(&mut s, "file.openDemo", json!({"name": demo.id}));
+        // A tempo curve over the first eight bars: a ramp up, one back down, then level.
+        let (bar, level) = (s.project.bar_ticks(), |bpm: f32| (bpm - TEMPO_RANGE.0) / (TEMPO_RANGE.1 - TEMPO_RANGE.0));
+        let (slow, fast) = (level(s.project.tempo), level(s.project.tempo + 30.0));
+        run(
+            &mut s,
+            "automation.add",
+            json!({"target": {"type": "tempo"}, "points": [[0, slow], [bar * 2, fast], [bar * 4, slow], [bar * 8, slow]], "place": true}),
+        );
+        run(&mut s, "marker.add", json!({"tick": bar * 4, "name": "Half way"}));
+        let out = run(&mut s, "file.exportMidi", json!({"path": path, "expand": false}));
+
+        let mut back = Session::default();
+        let read = run(&mut back, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+        sound(&back);
+        let (was, is) = (&*s.project, &*back.project);
+        // Every channel with notes, by name, with the notes it had: start, key, length, velocity.
+        let named = |p: &Project| p.channels.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let went = song_notes(was);
+        let sounding: Vec<String> = was.channels.iter().zip(&went).filter(|(_, notes)| !notes.is_empty()).map(|(c, _)| c.name.clone()).collect();
+        let went: Vec<_> = went.into_iter().filter(|notes| !notes.is_empty()).collect();
+        assert_eq!(named(is), sounding, "{}", demo.id);
+        let came: Vec<_> = (0..is.channels.len())
+            .map(|ch| {
+                let mut notes: Vec<_> = notes_of(&back, 0, ch)
+                    .into_iter()
+                    .map(|(start, len, key, vel)| (start, len, file_key(&is.channels[ch].plugin, key), vel))
+                    .collect();
+                notes.sort_unstable();
+                notes
+            })
+            .collect();
+        assert_eq!(came, went, "{}", demo.id);
+        assert_eq!((read["notes"].as_u64(), read["dropped"].clone()), (out["notes"].as_u64(), json!({})), "{}: {read}", demo.id);
+        // The instruments a program stands for come back as they were; the drums on a Drum Machine.
+        for (old, new) in was.channels.iter().filter(|c| sounding.contains(&c.name)).zip(&is.channels) {
+            let expected = if is_drums(old.plugin.kind) {
+                PluginKind::DrumMachine
+            } else {
+                program_of(old.plugin.kind).map_or(PluginKind::Pluck, |_| old.plugin.kind)
+            };
+            assert_eq!(new.plugin.kind, expected, "{}: {}", demo.id, old.name);
+            assert!((new.volume - old.volume).abs() < 0.005 && (new.pan - old.pan).abs() < 0.01, "{}: {}", demo.id, old.name);
+        }
+        // The signature, the markers, and the tempo all along: within the thinning, and the step
+        // the curve is read at where it bends (30 BPM over two bars).
+        let marked = |p: &Project| p.markers.iter().map(|m| (m.tick, m.name.clone())).collect::<Vec<_>>();
+        assert_eq!(((is.beats_per_bar, is.beat_unit), marked(is)), ((was.beats_per_bar, was.beat_unit), marked(was)), "{}", demo.id);
+        let step = 30.0 / f64::from(bar * 2) * f64::from(TEMPO_GRID) * 3.0;
+        for tick in (0..was.song_len()).step_by(7).map(f64::from) {
+            let (a, b) = (tempo_at(was, tick), tempo_at(is, tick));
+            assert!((a - b).abs() <= TEMPO_TOLERANCE + step, "{} at {tick}: {a} was read back as {b}", demo.id);
+        }
+        let (a, b) = (loopcraft_audio::song_secs(was, f64::from(was.song_len())), loopcraft_audio::song_secs(is, f64::from(was.song_len())));
+        assert!((a - b).abs() < a * 0.002, "{}: {a} s came back as {b} s", demo.id);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_previewed_file_plays_its_notes_at_its_timing_and_changes_nothing() {
+    let dir = folder("preview");
+    // At 60 BPM a beat is a second: A4 for half a second, then A5 at one second.
+    let two = Smf {
+        ppq: 96,
+        tempos: vec![Tempo { tick: 0, bpm: 60.0 }],
+        tracks: vec![Track { notes: vec![note(0, 48, 69, 100, 0), note(96, 48, 81, 100, 0)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let path = saved(&dir, "two.mid", &two);
+
+    let (audio, info) = preview(&path).unwrap();
+    assert_eq!(info["notes"], 2);
+    let rate = f64::from(audio.sample_rate);
+    let span = |from: f64, to: f64| &audio.channels[0][(from * rate) as usize..(to * rate) as usize];
+    let crossings = |x: &[f32]| x.windows(2).filter(|w| (w[0] < 0.0) != (w[1] < 0.0)).count();
+    let peak = |x: &[f32]| x.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    // Each pitch sounds where the file has it, at its frequency (two crossings a cycle over 0.3 s).
+    assert!(crossings(span(0.05, 0.35)).abs_diff(264) <= 3, "{}", crossings(span(0.05, 0.35)));
+    assert!(crossings(span(1.05, 1.35)).abs_diff(528) <= 3, "{}", crossings(span(1.05, 1.35)));
+    assert!(peak(span(0.6, 0.95)) < 1e-6, "silent between the notes");
+    assert!(peak(&audio.channels[0]) <= 0.9);
+
+    let mut s = Session::default();
+    let before = (s.project.channels.len(), s.project.patterns.len());
+    let said = run(&mut s, "browser.preview", json!({"path": path}));
+    assert!(said["summary"].as_str().unwrap().contains("2 notes"), "{said}");
+    assert_eq!((s.project.channels.len(), s.project.patterns.len()), before, "no channel, no pattern");
+    assert!(!s.can_undo(), "no undo step");
+    let output_rate = s.with_renderer(|r| r.sample_rate());
+    let frames = |secs: f32| vec![0.0f32; 2 * (secs * output_rate) as usize];
+    let mut block = frames(0.2);
+    s.with_renderer(|r| r.render(&mut block));
+    assert!(peak(&block) > 0.05, "heard with the transport stopped");
+
+    // Another file replaces it: the first note, which still had a quarter second to go, stops.
+    let late = Smf { ppq: 96, tracks: vec![Track { notes: vec![note(192, 48, 60, 100, 0)], ..Track::default() }], ..Smf::default() };
+    run(&mut s, "browser.preview", json!({"path": saved(&dir, "late.mid", &late)}));
+    let mut block = frames(0.25);
+    s.with_renderer(|r| r.render(&mut block));
+    assert!(peak(&block) < 1e-6, "the old notes stopped");
+    std::fs::write(dir.join("bad.mid"), b"broken").unwrap();
+    assert!(s.execute("browser.preview", &json!({"path": dir.join("bad.mid")})).is_err());
+    assert!(s.with_renderer(|r| r.preview_pos()).is_none(), "a failed replacement leaves the preview stopped");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn preview_keeps_sub_project_tick_notes_and_tempo_changes() {
+    let dir = folder("preview-ppq");
+    for (ppq, change, second) in [(960, 2, 4), (3840, 1, 1)] {
+        let mut smf = Smf {
+            ppq,
+            tempos: vec![Tempo { tick: change, bpm: 60.0 }],
+            tracks: vec![Track { notes: vec![note(0, 120, 69, 100, 0)], ..Track::default() }],
+            ..Smf::default()
+        };
+        let (first, _) = preview(&saved(&dir, "first.mid", &smf)).unwrap();
+        smf.tracks[0].notes.push(note(second, 120, 81, 100, 0));
+        let (both, _) = preview(&saved(&dir, "both.mid", &smf)).unwrap();
+        // 120 BPM up to the change, then 60. The second tone starts with a zero sample.
+        let onset = ((0.5 * f64::from(change) + f64::from(second - change)) / f64::from(ppq) * f64::from(PREVIEW_RATE)) as usize;
+        assert_eq!(&first.channels[0][..=onset], &both.channels[0][..=onset]);
+        assert_ne!(first.channels[0][onset + 1], both.channels[0][onset + 1]);
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_and_import_agree_on_duration_after_a_trailing_controller() {
+    let dir = folder("preview-duration");
+    let smf = Smf {
+        ppq: 480,
+        tracks: vec![Track { notes: vec![note(0, 480, 60, 100, 0)], changes: vec![set(3840, 0, What::Control(cc::VOLUME), 80)], ..Track::default() }],
+        ..Smf::default()
+    };
+    let params = json!({"path": saved(&dir, "trailing.mid", &smf)});
+    let mut session = Session::default();
+    let heard = run(&mut session, "browser.preview", params.clone());
+    let dialog = run(&mut session, "view.midiImport", params);
+    assert_eq!(heard["seconds"], 0.5);
+    assert_eq!(heard["summary"], dialog["summary"]);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn preview_plays_high_pitches_without_folded_harmonics() {
+    for key in 125..=127 {
+        let smf = Smf { ppq: 96, ticks: 96, tracks: vec![Track { notes: vec![note(0, 96, key, 100, 0)], ..Track::default() }], ..Smf::default() };
+        let (audio, _) = render_preview(&smf);
+        let rate = f64::from(audio.sample_rate);
+        let hz = 440.0 * 2.0_f64.powf((f64::from(key) - 69.0) / 12.0);
+        assert!(hz < rate / 2.0);
+        let strength = |frequency: f64| {
+            let mut re = 0.0;
+            let mut im = 0.0;
+            for (i, &sample) in audio.channels[0].iter().enumerate() {
+                let (sin, cos) = (std::f64::consts::TAU * frequency * i as f64 / rate).sin_cos();
+                re += f64::from(sample) * cos;
+                im += f64::from(sample) * sin;
+            }
+            re.hypot(im) / audio.frames() as f64
+        };
+        assert!(strength(hz) > 0.02, "missing fundamental at {hz} Hz");
+        assert!(strength(rate - 2.0 * hz) < 0.001, "aliased second harmonic for key {key}");
+    }
+}
+
+#[test]
+fn preview_reports_limits_that_affect_the_audition() {
+    let dir = folder("preview-limits");
+    let mut notes = vec![note(0, 384, 69, 100, 0)];
+    notes.extend((0..PREVIEW_NOTES as u32).map(|i| note(60_000 + i, 1, 81, 100, 0)));
+    let smf = Smf { ppq: 96, tracks: vec![Track { notes, ..Track::default() }], ..Smf::default() };
+    let result = run(&mut Session::default(), "browser.preview", json!({"path": saved(&dir, "limited.mid", &smf)}));
+    let summary = result["summary"].as_str().unwrap();
+    assert!(summary.starts_with("first 20000 notes, first 300 seconds, 1 s hold limit · Partial preview"), "{summary}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

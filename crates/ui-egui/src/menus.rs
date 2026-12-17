@@ -22,6 +22,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.mix_separate", "Mix in Separate Window", "", Some("Cmd+Shift+=")),
     ("window.studio_utilities", "Studio Utilities", "Window > Studio Utilities", None),
     ("window.rack", "Rack & Beat Workstation", "Window > Rack & Beat Workstation", Some("Cmd+Shift+R")),
+    ("window.loopcraft", "LoopCraft Studio", "Window > LoopCraft Studio", Some("Cmd+Shift+L")),
     ("window.plugin_portal", "Plugin Portal (SWTDR34MZ)", "Window > Plugin Portal", None),
     ("window.batch_bounce", "Batch Stem Bounce…", "Window > Batch Stem Bounce…", None),
     ("window.transport", "Transport", "Window > Transport", Some("Cmd+1")),
@@ -400,6 +401,15 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                     .clicked()
                 {
                     let _ = run_ui_command(app, "window.rack", &json!({}));
+                }
+                if ui
+                    .small_button(crate::localization::text("LoopCraft"))
+                    .on_hover_text(crate::localization::text(
+                        "Open Unified LoopCraft Studio (Channel Rack, Piano Roll, Playlist, 13 Synths/SF2, 33 FX & SoundCraft ASIO Bridge)",
+                    ))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.loopcraft", &json!({}));
                 }
                 if ui
                     .small_button(crate::localization::text("Plugin Portal"))
@@ -848,6 +858,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         }
         "window.studio_utilities" => toggle(&mut app.studio_tools.show_utilities),
         "window.rack" => toggle(&mut app.rack.open),
+        "window.loopcraft" => toggle(&mut app.loopcraft.open),
         "window.plugin_portal" => {
             app.studio_tools.show_utilities = true;
             app.studio_tools.active_tab = crate::studio_tools::UtilityTab::PluginPortal;

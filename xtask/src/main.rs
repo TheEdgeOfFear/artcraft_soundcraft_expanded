@@ -36,6 +36,14 @@ const LAYERS: &[(&str, u8)] = &[
     ("playback", 4),
     ("automation", 5),
     ("ui-egui", 6),
+    ("loopcraft-dsp", 0),
+    ("loopcraft-midi", 0),
+    ("loopcraft-audiofile", 0),
+    ("loopcraft-project", 2),
+    ("loopcraft-audio", 3),
+    ("loopcraft-plugins", 4),
+    ("loopcraft-engine", 4),
+    ("loopcraft-ui-egui", 6),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
 const STANDALONE: &[&str] = &["time", "midi", "video", "dsp"];

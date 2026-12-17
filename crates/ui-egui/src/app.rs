@@ -153,6 +153,7 @@ impl SoundApp {
             control_surface: crate::control_surface::ControlSurfaceState::default(),
             studio_tools: crate::studio_tools::StudioToolsState::default(),
             rack: crate::rack::RackWorkstationState::default(),
+            loopcraft: crate::loopcraft_studio::LoopcraftStudioState::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -258,6 +259,7 @@ impl SoundApp {
             crate::control_surface::step(self);
             crate::studio_tools::step(self, ctx);
             crate::rack::step(self, ctx, dt);
+            crate::loopcraft_studio::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {
@@ -427,6 +429,7 @@ impl SoundApp {
         extra_windows::show(self, &ctx);
         crate::studio_tools::show(self, &ctx);
         crate::rack::show(self, &ctx);
+        crate::loopcraft_studio::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);

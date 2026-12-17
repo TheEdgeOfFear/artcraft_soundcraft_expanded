@@ -1,3 +1,28 @@
+# SoundCraft ASIO Edition v1.3 (Enhanced) — Release Notes
+
+## What's New in v1.3 Enhanced
+
+- **Unified LoopCraft Studio Integration (`storytold/loopcraft` merged into SoundCraft — `Ctrl+Shift+L` / Top-Bar `LoopCraft` Button)**:
+  - Embedded the full pure-Rust **LoopCraft** pattern-based workstation (`loopcraft-dsp`, `loopcraft-midi`, `loopcraft-project`, `loopcraft-audio`, `loopcraft-audiofile`, `loopcraft-engine`, `loopcraft-plugins`, `loopcraft-ui-egui`) directly inside SoundCraft ASIO Edition, runnable either in its own second-monitor OS window (`Pop Out Window`) or docked inside SoundCraft.
+  - Includes LoopCraft's **Channel Rack & Step Sequencer**, **Piano Roll** (slides, portamento, ghost notes, chord/scale stamps, velocity/pan/pitch/cutoff lanes, arpeggiator, strum, chop, humanize), **Playlist** (patterns, audio clips, automation clips, Performance Mode), **Mixer** (33 built-in FX, PDC, sidechain, vocoder, stutter, multiband), **13 built-in instruments** (Triple Osc, FM, SuperSaw, Wavetable, 32-partial Additive, Granular, String Ensemble, Pluck, Slicer, Drum Synth, Drum Pads, Sampler, and **SoundFont 2 `.sf2` player**), plus **4 built-in demo songs** (*First Light*, *After Hours*, *Rainy Window*, *Tide Pools*).
+- **Zero-Allocation Single-ASIO Audio Bridge (`loopcraft_studio`)**:
+  - Wrapped LoopCraft's lock-free `Callback` + `Renderer` inside `soundcraft_dsp::plugins::loopcraft_bridge` so LoopCraft streams stereo audio directly through SoundCraft's single Windows ASIO callback without single-instance driver conflicts, and passes cleanly through SoundCraft inserts, sidechain routing, and Batch Stem Bounce.
+- **SoundCraft <-> LoopCraft MIDI, Audio, Stem, IR & Plugin Portal Bridges**:
+  - **Route to SoundCraft ASIO**: 1-click creation/monitoring of the `LoopCraft Studio` bridge track.
+  - **Send Pattern MIDI -> SoundCraft** & **Send Song MIDI -> SoundCraft**: Exports LoopCraft pattern or playlist MIDI notes (scaled from LoopCraft's `PPQ = 96` to SoundCraft's `960` TPQ) directly onto SoundCraft MIDI/Instrument tracks to trigger any SoundCraft VST3, CLAP, Portal (`BA-55`, etc.), `sfz_player`, or `drum_rack` instrument.
+  - **Print Audio -> SoundCraft Timeline** & **Print Stems -> SoundCraft**: Renders either LoopCraft's full stereo master mix or every active mixer insert stem separately via `Offline::span_output` directly onto individual SoundCraft Stereo Audio tracks.
+  - **Load Convolver IR (.wav)...**: 1-click custom `.wav`/`.flac`/`.aif` impulse response loader wired directly into LoopCraft's Convolution Reverb on the active mixer insert.
+  - **Sync Transport & BPM** & **Shared Plugin Portal Folder**: Lockstep Play/Stop and BPM sync, plus automatic registration of `%LOCALAPPDATA%\Programs\Common\VST3\SoundCraft-Portal` inside LoopCraft.
+- **Clean-Room SFZ Multisample Player (`sfz_player`)**:
+  - Pure-Rust `.sfz` multisample parser (`<control>`, `<global>`, `<group>`, `<region>`, note names, velocity splits, loop modes, amp ADSR) + 32-voice allocation-free polyphonic playback engine with lock-free bank hot-swapping (`Load .sfz...`), built-in warm electric-piano fallback tone, and `+ New SFZ Player` 1-click track creation.
+- **Core Library Preset Browser (32 Factory Presets)**:
+  - Searchable, category-filtered **Core Library (32 Presets)** inside the Device Rack (`Bass`, `Leads`, `Pads & Keys`, `Drums & Beats`, `Guitar & Metal`, `FX Chains`, `Mastering`) with 1-click **Load** and **Audition**.
+- **Transient Loop Slicer -> 16-Pad Drum Rack & Groove Pool**:
+  - **Slice Audio Loop -> 16 Pads...** (`Transients` energy-onset detection via `loopcraft_dsp::slice` + BPM estimate, or `Equal 16`) chops any `.wav`/`.flac`/`.mp3`/`.ogg` loop onto choke-grouped pads 1..16 of `drum_rack` and optionally generates a matching 1-bar 16-step chromatic MIDI clip.
+  - **Groove & Swing Pool**: 9 non-destructive timing/velocity feel templates (`Straight 50%`, `MPC 16-Bit 54%–66%`, `Triplet Shuffle`, `Laid-Back Pocket`, `Pushed Energetic`, `Humanize Live`) applicable in 1 click to Step Sequencer lanes or SoundCraft MIDI clips.
+
+---
+
 # SoundCraft ASIO Edition v1.2 — Release Notes
 
 ## What's New in v1.2

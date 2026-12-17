@@ -30,6 +30,7 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod localization;
+pub mod loopcraft_studio;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
 pub mod menus;
@@ -642,6 +643,8 @@ pub struct SoundApp {
     pub studio_tools: studio_tools::StudioToolsState,
     /// Modular Rack & Beat Workstation (Device Rack, 32 Macros, Step Sequencer, 16-Pad Drum Rack, Patchbay, Clip Launcher).
     pub rack: rack::RackWorkstationState,
+    /// Embedded LoopCraft Studio workstation (`storytold/loopcraft`).
+    pub loopcraft: loopcraft_studio::LoopcraftStudioState,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]

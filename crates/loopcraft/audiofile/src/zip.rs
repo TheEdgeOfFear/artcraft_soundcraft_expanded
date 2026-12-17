@@ -1,0 +1,177 @@
+//! A minimal ZIP container, written from the PKWARE application note (APPNOTE.TXT): stored
+//! entries only, no compression, no ZIP64, no encryption. The reader treats every byte as hostile:
+//! offsets and sizes are checked against the file, checksums are verified, and an entry whose name
+//! could leave the folder it is unpacked into (`..`, an absolute path, a drive letter, a
+//! backslash) makes the whole archive an error.
+//!
+//! This module delegates to [`craft_zip`] (the `zip` crate wrapper in craft-libs).
+
+use crate::Error;
+pub use craft_zip::{Archive as CraftZipArchive, Compression, Writer as CraftZipWriter};
+
+const CRC_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let (mut c, mut bit) = (i as u32, 0);
+        while bit < 8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+};
+
+/// CRC-32 as ZIP, gzip and PNG use it (reflected polynomial 0xEDB88320).
+pub fn crc32(data: &[u8]) -> u32 {
+    !data.iter().fold(!0u32, |c, &byte| CRC_TABLE[usize::from(c as u8 ^ byte)] ^ (c >> 8))
+}
+
+/// Writes `(name, bytes)` entries, uncompressed. Names use `/` and are stored as UTF-8.
+pub fn write(entries: &[(impl AsRef<str>, impl AsRef<[u8]>)]) -> Result<Vec<u8>, Error> {
+    let mut writer = CraftZipWriter::new();
+    for (name, data) in entries {
+        writer.add(name.as_ref(), data.as_ref(), Compression::Stored).map_err(|e| Error::Zip(e.to_string()))?;
+    }
+    writer.finish().map_err(|e| Error::Zip(e.to_string()))
+}
+
+/// Whether unpacking `name` below a folder stays inside that folder on every platform.
+fn is_safe(name: &str) -> bool {
+    !name.contains(['\\', ':']) && !name.chars().any(char::is_control) && name.split('/').all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+/// Reads the entries of a ZIP file as `(name, bytes)`, the bytes borrowed from `bytes`. Folder
+/// entries are skipped. Compressed or encrypted entries, unsafe names, bad checksums and anything
+/// pointing outside the file are errors.
+pub fn read(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: u64::MAX };
+    let mut archive = CraftZipArchive::open(bytes, limits).map_err(|e| Error::Zip(e.to_string()))?;
+
+    // Collect names first (two passes: validate, then read).
+    let names: Vec<String> = archive
+        .names()
+        .filter_map(|name| {
+            if name.ends_with('/') {
+                None
+            } else if !is_safe(&name) {
+                Some(Err(Error::Zip(format!("cannot read the ZIP file: the entry name '{name}' is not a safe relative path"))))
+            } else {
+                Some(Ok(name.into_owned()))
+            }
+        })
+        .collect::<Result<Vec<String>, Error>>()?;
+
+    let mut entries = Vec::new();
+    for name in names {
+        // Read the full entry content. Stored entries have no compression, so declared == actual size.
+        let data = archive.read(&name, u64::MAX).map_err(|e| Error::Zip(e.to_string()))?;
+        if let Some(data) = data {
+            entries.push((name, data));
+        }
+    }
+    Ok(entries)
+}
+
+/// Returns an iterator over entry names in a ZIP archive. Folder entries (ending with `/`) are skipped.
+pub fn entry_names(bytes: &[u8]) -> Result<Vec<String>, Error> {
+    let limits = craft_zip::Limits { max_entries: 65_535, max_total_bytes: u64::MAX };
+    let archive = CraftZipArchive::open(bytes, limits).map_err(|e| Error::Zip(e.to_string()))?;
+
+    let names: Vec<String> = archive.names().filter_map(|name| if name.ends_with('/') { None } else { Some(name.into_owned()) }).collect();
+
+    Ok(names)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> Vec<u8> {
+        write(&[("project.loopproj", &b"{}"[..]), ("samples/kick drum \u{e9}.wav", &[1, 2, 3, 250][..]), ("samples/empty.wav", &[][..])]).unwrap()
+    }
+
+    #[test]
+    fn written_archives_read_back() {
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let zip = sample();
+        let entries = read(&zip).unwrap();
+        assert_eq!(
+            entries,
+            [
+                ("project.loopproj".to_string(), b"{}"[..].to_vec()),
+                ("samples/kick drum \u{e9}.wav".to_string(), [1, 2, 3, 250][..].to_vec()),
+                ("samples/empty.wav".to_string(), [][..].to_vec())
+            ]
+        );
+        assert_eq!(&zip[..4], b"PK\x03\x04");
+        let empty: Vec<(&str, &[u8])> = vec![];
+        assert_eq!(read(&write(&empty).unwrap()).unwrap(), Vec::<(String, Vec<u8>)>::new());
+        // A folder entry is skipped; data entries are preserved.
+        let commented = write(&[("samples/", &[][..]), ("samples/a.wav", &b"abc"[..])]).unwrap();
+        let result = read(&commented).unwrap();
+        assert_eq!(result, vec![("samples/a.wav".to_string(), b"abc"[..].to_vec())]);
+    }
+
+    #[test]
+    fn names_that_escape_the_folder_are_rejected() {
+        for name in [
+            "../evil.wav",
+            "samples/../../evil.wav",
+            "/etc/passwd",
+            "C:/Windows/evil.dll",
+            "C:evil",
+            "..\\evil.wav",
+            "\\\\server\\share",
+            "samples//a",
+            "./a",
+            "a/.",
+            "",
+            "a\0b",
+            "..",
+        ] {
+            assert!(read(&write(&[(name, b"x")]).unwrap()).is_err(), "{name:?}");
+        }
+        for name in ["a", "samples/a.b/c..d", "...", "samples/ü.wav"] {
+            assert!(read(&write(&[(name, b"x")]).unwrap()).is_ok(), "{name:?}");
+        }
+    }
+
+    #[test]
+    fn damaged_truncated_and_lying_archives_are_errors_not_panics() {
+        let zip = sample();
+        assert!(read(&[]).is_err() && read(b"PK\x05\x06").is_err());
+        for cut in 0..zip.len() {
+            assert!(read(&zip[..cut]).is_err(), "cut at {cut}");
+        }
+        // Single-byte corruption: caught or leaves a readable archive; none panics.
+        for at in 0..zip.len() {
+            let mut bad = zip.clone();
+            bad[at] ^= 0xFF;
+            let _ = read(&bad);
+        }
+    }
+
+    #[test]
+    fn entry_names_works() {
+        let zip = sample();
+        let names: Vec<String> = entry_names(&zip).unwrap();
+        assert_eq!(names, vec!["project.loopproj", "samples/kick drum \u{e9}.wav", "samples/empty.wav"]);
+    }
+
+    #[test]
+    fn entry_names_skips_folders() {
+        let zip = write(&[("samples/", &[][..]), ("samples/a.wav", &b"abc"[..])]).unwrap();
+        let names: Vec<String> = entry_names(&zip).unwrap();
+        assert_eq!(names, vec!["samples/a.wav"]);
+    }
+
+    #[test]
+    fn empty_archive() {
+        let zip = write(&[] as &[(&str, &[u8])]).unwrap();
+        assert!(read(&zip).unwrap().is_empty());
+        assert_eq!(entry_names(&zip).unwrap(), Vec::<String>::new());
+    }
+}

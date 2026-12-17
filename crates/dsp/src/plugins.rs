@@ -8,6 +8,7 @@ pub mod dynamics;
 pub mod eq;
 pub mod freq_shifter;
 pub mod harmonic;
+pub mod loopcraft_bridge;
 pub mod metal_gate;
 pub mod modulation;
 pub mod neural_amp;
@@ -16,6 +17,7 @@ pub mod pitch;
 pub mod rack_mod;
 pub mod reverb;
 pub mod sampler;
+pub mod sfz_player;
 pub mod strip;
 pub mod synth;
 pub mod tuner;
@@ -63,6 +65,8 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &synth::SYNTH_INFO,
     &drums::DRUM_INFO,
     &drum_rack::DRUM_RACK_INFO,
+    &loopcraft_bridge::LOOPCRAFT_STUDIO_INFO,
+    &sfz_player::SFZ_PLAYER_INFO,
     &sampler::SAMPLER_INFO,
 ];
 
@@ -107,6 +111,8 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "subtractive_synth" => Box::new(synth::SubtractiveSynth::new()),
         "drum_synth" => Box::new(drums::DrumSynth::new()),
         "drum_rack" => Box::new(drum_rack::DrumRack::new()),
+        "loopcraft_studio" => Box::new(loopcraft_bridge::LoopcraftStudio::new()),
+        "sfz_player" => Box::new(sfz_player::SfzPlayer::new()),
         "sampler" => Box::new(sampler::Sampler::new()),
         _ => return None,
     })

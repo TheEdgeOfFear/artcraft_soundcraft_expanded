@@ -8,6 +8,7 @@
 //! 4. Quantized Clip & Scene Launcher Grid + Retrospective MIDI Capture
 
 mod clip_launcher;
+mod core_library;
 mod device_rack;
 mod parallel_mod;
 mod step_sequencer;
@@ -356,12 +357,18 @@ pub struct RackWorkstationState {
     pub add_device_for_instrument: bool,
     pub missing_portal_plugins: Vec<String>,
     pub preset_name: String,
+    pub show_core_library: bool,
+    pub core_lib_search: String,
+    pub core_lib_category: String,
 
     // Phase 2: Step Sequencer & 16-Pad Drum Rack
     pub lanes: Vec<StepLane>,
     pub selected_lane: usize,
     pub selected_step: usize,
     pub selected_pad: usize,
+    pub slice_equal_mode: bool,
+    pub slice_auto_pattern: bool,
+    pub groove_template: usize,
     pub seq_running: bool,
     pub seq_sync_transport: bool,
     pub seq_bars: i64,
@@ -426,10 +433,16 @@ impl Default for RackWorkstationState {
             add_device_for_instrument: false,
             missing_portal_plugins: Vec::new(),
             preset_name: "My Rack".into(),
+            show_core_library: false,
+            core_lib_search: String::new(),
+            core_lib_category: "All".into(),
             lanes,
             selected_lane: 0,
             selected_step: 0,
             selected_pad: 0,
+            slice_equal_mode: false,
+            slice_auto_pattern: true,
+            groove_template: 0,
             seq_running: false,
             seq_sync_transport: true,
             seq_bars: 1,

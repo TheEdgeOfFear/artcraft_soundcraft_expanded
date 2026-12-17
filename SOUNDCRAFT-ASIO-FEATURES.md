@@ -1,14 +1,22 @@
-# SoundCraft ASIO Edition (V1.2) — Features Added Above Standard SoundCraft
+# SoundCraft ASIO Edition (V1.3) — Features Added Above Standard SoundCraft
 
 **Base Version:** SoundCraft v0.21.0 (pure-Rust open-source DAW, upstream `storytold/soundcraft`)  
-**Edition Release:** V1.2 (built on `TheEdgeOfFear/artcraft_soundcraft_expanded` v1.1 + Built-in Open-Source Plugin Portal)  
+**Edition Release:** V1.3 (`TheEdgeOfFear/artcraft_soundcraft_expanded` v1.2 + Unified `storytold/loopcraft` Studio + Built-in Open-Source Plugin Portal)  
 **Target Platform:** Windows x86_64 (native Steinberg ASIO enabled via `--features asio`)
 
-This document summarizes every feature, DSP plugin, hardware integration, workflow improvement, and engine enhancement implemented in **SoundCraft ASIO Edition V1.2** above standard upstream SoundCraft.
+This document summarizes every feature, DSP plugin, hardware integration, workflow improvement, and engine enhancement implemented in **SoundCraft ASIO Edition V1.3** above standard upstream SoundCraft.
 
 ---
 
-## 0. Built-in Open-Source Plugin Portal & Modular Rack & Beat Workstation (New in V1.2)
+## 0. Unified LoopCraft Studio + Rack & Beat Workstation + Open-Source Plugin Portal (V1.2 – V1.3)
+
+- **Unified LoopCraft Studio (`crates/loopcraft/*`, `crates/dsp/src/plugins/loopcraft_bridge.rs`, `crates/ui-egui/src/loopcraft_studio.rs`) — New in V1.3**:
+  - Accessible via the top bar (**LoopCraft**), **Window > LoopCraft Studio**, or `Ctrl+Shift+L` (supports both a second-monitor OS window and docked mode).
+  - Embeds the full **LoopCraft** pattern-based workstation (`Channel Rack`, `Piano Roll`, `Playlist`, `Mixer`, `33 FX`, `13 Instruments + SoundFont 2 .sf2 Player`, `4 Demo Songs`), routed through SoundCraft's single ASIO audio callback via `loopcraft_studio` (`ExternalStereoRenderer`) so there are no single-instance ASIO driver conflicts.
+  - **SoundCraft <-> LoopCraft Bridge Toolbar**: 1-click **Route to SoundCraft ASIO**, **Sync Transport & BPM**, **Demo Songs** switcher, **Send Pattern MIDI -> SoundCraft**, **Send Song MIDI -> SoundCraft**, **Print Audio -> SoundCraft Timeline**, **Print Stems -> SoundCraft** (per-insert offline stem extraction), **Load Convolver IR (.wav)...**, and automatic sharing of SoundCraft's Plugin Portal VST3 folder (`%LOCALAPPDATA%\Programs\Common\VST3\SoundCraft-Portal`).
+  - **SFZ Multisample Player (`crates/dsp/src/plugins/sfz_player.rs`)**: Clean-room `.sfz` parser + 32-voice allocation-free multisample instrument (`sfz_player`) with lock-free bank loading (`Load .sfz...`) and built-in warm tine fallback.
+  - **Core Library (`crates/ui-egui/src/rack/core_library.rs`)**: 32 factory presets spanning 7 categories (`Bass`, `Leads`, `Pads & Keys`, `Drums & Beats`, `Guitar & Metal`, `FX Chains`, `Mastering`) with instant Load & Audition.
+  - **Transient Loop Slicer & Groove Pool (`crates/ui-egui/src/rack/step_sequencer.rs`)**: Energy-onset transient slicing (`Slice Audio Loop -> 16 Pads...`) with BPM estimation + 1-bar pattern generation and 9-template Groove & Swing Pool for Step Sequencer and MIDI clips.
 
 - **Modular Rack & Beat Workstation (`crates/ui-egui/src/rack/`, `crates/engine/src/cmd/rack.rs`, `crates/dsp/src/plugins/drum_rack.rs`, `crates/dsp/src/plugins/rack_mod.rs`)**:
   - Accessible via the top bar (**Rack & Beats**), **Window > Rack & Beat Workstation**, or `Ctrl+Shift+R`. Works seamlessly with built-in DSP, hosted VST3, hosted CLAP, and plugins installed from the Open-Source Plugin Portal.

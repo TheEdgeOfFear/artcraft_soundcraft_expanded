@@ -54,7 +54,36 @@ fn draw_preset_bar(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, t: &Tokens) {
         if ui.small_button("Metal Guitar Chain").clicked() {
             apply_starter_rack(app, tid, "", &["metal_gate", "neural_amp", "cab_ir", "phase_align", "rack_utility"], "Metal Guitar Rack");
         }
+        ui.separator();
+        let lib_lbl = if app.rack.show_core_library { "Hide Core Library" } else { "Core Library (32 Presets)" };
+        if ui
+            .add(egui::Button::new(RichText::new(lib_lbl).small().color(Color32::WHITE)).fill(if app.rack.show_core_library {
+                t.accent
+            } else {
+                Color32::from_rgb(56, 78, 108)
+            }))
+            .clicked()
+        {
+            app.rack.show_core_library = !app.rack.show_core_library;
+        }
+        let has_sfz = app.engine.session().track(tid).and_then(|tr| tr.instrument.as_ref()).is_some_and(|i| i.plugin == "sfz_player");
+        if has_sfz && ui.button("Load .sfz...").on_hover_text("Load an open-licensed .sfz multisample instrument bank").clicked() {
+            super::core_library::load_sfz_dialog(app);
+        }
+        if ui.button("+ New SFZ Player").on_hover_text("Create an Instrument track with the clean-room SFZ Multisample Player").clicked() {
+            let _ = app.engine.execute(
+                "rack.create_instrument",
+                &json!({"name": "SFZ Instrument", "instrument": "sfz_player", "fx": ["plate_reverb", "rack_utility"]}),
+            );
+            app.rack.locked_track = app.engine.session().edit.selected_tracks.first().copied();
+            app.rack.status = "Created SFZ Multisample Player track — click `Load .sfz...` or play built-in electric keys!".into();
+        }
     });
+
+    if app.rack.show_core_library {
+        ui.add_space(4.0);
+        super::core_library::draw_core_library_drawer(app, ui, tid, t);
+    }
 
     if !app.rack.missing_portal_plugins.is_empty() {
         let missing = app.rack.missing_portal_plugins.clone();

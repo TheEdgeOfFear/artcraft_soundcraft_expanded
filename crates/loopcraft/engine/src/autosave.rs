@@ -1,0 +1,138 @@
+//! Crash recovery. While a project has unsaved changes, the session keeps a copy in the user's
+//! data folder; a clean save, a clean exit or a new project removes it. If the copy is still there
+//! at start-up, the last session did not end cleanly and its work can be recovered.
+
+use std::path::PathBuf;
+
+use loopcraft_project::Project;
+use serde_json::{Value, json};
+
+use crate::commands::{Command, cmd, no_history};
+use crate::scope::{self, Scoped};
+use crate::{Error, Result, Session};
+
+pub const COMMANDS: &[Command] = &[
+    no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
+        let project = recovery().ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
+        let warnings = s.replace_project(project, None);
+        // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
+        s.dirty = true;
+        s.autosaved = Some(s.revision);
+        Ok(json!({"warnings": warnings}))
+    })),
+    cmd("file.discardRecovery", "Discard recovered work", "", "", "", |_, _| {
+        clear();
+        Ok(Value::Null)
+    }),
+];
+
+static DATA_DIR: Scoped<Option<PathBuf>> = Scoped::new();
+
+/// Overrides the folder the recovery copy is kept in (portable installs, tests).
+pub fn set_data_dir(dir: PathBuf) {
+    DATA_DIR.with(|data| *data = Some(dir));
+}
+
+/// Where the recovery copy lives: the folder given to [`set_data_dir`], else the platform's
+/// per-user data folder.
+/// LoopCraft's per-user data folder.
+pub(crate) fn data_dir() -> Option<PathBuf> {
+    let var = |name: &str| std::env::var_os(name).filter(|v| !v.is_empty()).map(PathBuf::from);
+    DATA_DIR
+        .with(|data| data.clone())
+        // A test never touches the real user folder, nor another test's.
+        .or_else(scope::folder)
+        .or_else(|| var("LOCALAPPDATA").map(|d| d.join("LoopCraft")))
+        .or_else(|| var("XDG_DATA_HOME").map(|d| d.join("loopcraft")))
+        .or_else(|| {
+            var("HOME")
+                .map(|h| if cfg!(target_os = "macos") { h.join("Library/Application Support/LoopCraft") } else { h.join(".local/share/loopcraft") })
+        })
+}
+
+fn path() -> Option<PathBuf> {
+    Some(data_dir()?.join("autosave.loopproj"))
+}
+
+/// The project left behind by a session that did not end cleanly, if any.
+pub fn recovery() -> Option<Project> {
+    serde_json::from_slice(&crate::read_file(path()?).ok()?).ok()
+}
+
+/// Removes the recovery copy (after a save, on a clean exit, or when the user declines it).
+pub fn clear() {
+    if let Some(path) = path() {
+        // Already gone is fine; anything else leaves a stale copy the next start will offer.
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+impl Session {
+    /// Removes this session's recovery copy, if it wrote or adopted one.
+    pub(crate) fn clear_autosave(&mut self) {
+        if self.autosaved.take().is_some() {
+            clear();
+        }
+    }
+
+    /// Writes the recovery copy if the project has unsaved changes it doesn't hold yet. Hosts
+    /// call this every few seconds; it returns whether it wrote.
+    pub fn autosave(&mut self) -> Result<bool> {
+        if !self.dirty || self.autosaved == Some(self.revision) {
+            return Ok(false);
+        }
+        let path = path().ok_or_else(|| Error::Io("no user data folder for the recovery copy".into()))?;
+        let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(io)?;
+        }
+        crate::hosting::store_states(self);
+        let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
+        craft_atomic::atomic_write(&path, &json).map_err(io)?;
+        self.autosaved = Some(self.revision);
+        Ok(true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One test: the data folder is process-global state.
+    #[test]
+    fn unsaved_work_survives_and_clean_ends_leave_nothing() {
+        // The crate's tests share one per-process data folder; this test owns the recovery copy in it.
+        let dir = data_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        clear();
+        let mut s = Session::default();
+        assert!(!s.autosave().unwrap(), "nothing to save for a clean project");
+        assert!(recovery().is_none() && s.execute("file.recover", &json!({})).is_err());
+
+        s.execute("transport.tempo", &json!({"bpm": 99})).unwrap();
+        assert!(s.autosave().unwrap());
+        assert!(!s.autosave().unwrap(), "unchanged since the last copy");
+        s.execute("channel.step", &json!({"step": 3})).unwrap();
+        assert!(s.autosave().unwrap());
+
+        // The process "crashes": a new session finds the copy.
+        let mut next = Session::default();
+        assert_eq!(recovery().unwrap().tempo, 99.0);
+        next.execute("file.recover", &json!({})).unwrap();
+        assert!(next.dirty && next.project.patterns[0].step_on(1, 3) && next.path.is_none());
+
+        // Saving cleans up; so does declining.
+        let saved = dir.join("kept");
+        next.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+        assert!(recovery().is_none());
+        s.execute("transport.tempo", &json!({"bpm": 98})).unwrap();
+        s.autosave().unwrap();
+        s.execute("file.discardRecovery", &json!({})).unwrap();
+        assert!(recovery().is_none());
+
+        std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
+        assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");
+        clear();
+        std::fs::remove_file(saved.with_extension("loopproj")).unwrap();
+    }
+}

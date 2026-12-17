@@ -1,0 +1,33 @@
+[package]
+name = "loopcraft-audiofile"
+description = "LoopCraft audio file I/O: decode WAV/AIFF/FLAC/MP3/Ogg/AAC/M4A/ALAC/CAF/MKV/WebM, encode WAV/FLAC/MP3/Ogg Vorbis (via craft-libs)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro = "warn"
+todo = "warn"
+too_many_arguments = "allow"
+needless_range_loop = "allow"
+type_complexity = "allow"
+should_implement_trait = "allow"
+
+[dependencies]
+loopcraft-dsp = { workspace = true }
+# Encoding delegates to craft-libs (WAV, AIFF, FLAC, MP3).
+craft-audio = { workspace = true }
+# SoundFont 2 parsing delegates to craft-sf2.
+craft-sf2 = { workspace = true }
+# ZIP container delegates to craft-zip.
+craft-zip = { workspace = true }
+# Error handling for the public API.
+thiserror = "2"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# Ogg Vorbis encoding builds libvorbis C sources via vorbis_rs (desktop only).
+craft-audio = { workspace = true, features = ["vorbis-encode"] }

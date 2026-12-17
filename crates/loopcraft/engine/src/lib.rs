@@ -1,0 +1,797 @@
+//! The LoopCraft command engine. A [`Session`] owns the project, its undo history, the audio
+//! renderer and the serde view state. Every user-visible action is a registered [`Command`]; menus,
+//! shortcuts, the CLI, the control channel and MCP all dispatch the same commands by id through
+//! [`Session::execute`]. Nothing here depends on a UI toolkit.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+use std::sync::{Arc, Mutex, PoisonError};
+
+use loopcraft_audio::{PlayMode, Renderer, SampleBank};
+pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
+use loopcraft_dsp::{AudioBuffer, SoundFont};
+use loopcraft_project::{Plugin, PluginKind, Project};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+pub mod arrange;
+mod arrangements;
+mod audiochain;
+pub mod audioedit;
+pub mod autoedit;
+pub mod autosave;
+pub mod bounce;
+pub mod catalog;
+mod chansettings;
+mod chanstate;
+mod clipcursor;
+pub mod clips;
+mod commands;
+pub mod composer;
+pub mod controllers;
+pub mod demo;
+pub mod gridkeys;
+pub mod hosting;
+pub mod jobs;
+pub mod library;
+pub mod midiio;
+pub mod package;
+pub mod pads;
+mod patterns;
+pub mod perform;
+pub mod pianoroll;
+pub mod prefs;
+pub mod presets;
+pub mod recopts;
+pub mod recording;
+mod routing;
+pub mod scope;
+pub mod scripts;
+mod slicer;
+pub mod songs;
+pub mod steps;
+mod stretch;
+pub mod surface;
+pub mod templates;
+pub mod tempolane;
+pub mod userpresets;
+pub mod views;
+pub mod workspace;
+
+pub use chanstate::CHANNEL_STATE_EXTENSION;
+pub use commands::{Command, PLAYLIST_GRID};
+pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout};
+
+/// Every command, assembled once from the modules that define them. To add a group of commands,
+/// write a module with its own `pub const COMMANDS: &[Command]` (using the `pub(crate)` helpers in
+/// `commands.rs`) and list it here.
+// One module per line, so branches that each add one merge cleanly.
+#[rustfmt::skip]
+pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::new(|| {
+    [
+        commands::CORE,
+        autosave::COMMANDS,
+        arrange::COMMANDS,
+        arrangements::COMMANDS,
+        clips::COMMANDS,
+        presets::COMMANDS,
+        recording::COMMANDS,
+        recopts::COMMANDS,
+        routing::COMMANDS,
+        library::COMMANDS,
+        bounce::COMMANDS,
+        package::COMMANDS,
+        pianoroll::COMMANDS,
+        gridkeys::COMMANDS,
+        steps::COMMANDS,
+        prefs::COMMANDS,
+        stretch::COMMANDS,
+        hosting::COMMANDS,
+        slicer::COMMANDS,
+        pads::COMMANDS,
+        views::COMMANDS,
+        workspace::COMMANDS,
+        controllers::COMMANDS,
+        composer::COMMANDS,
+        audioedit::COMMANDS,
+        chansettings::COMMANDS,
+        autoedit::COMMANDS,
+        songs::COMMANDS,
+        scripts::COMMANDS,
+        templates::COMMANDS,
+        tempolane::COMMANDS,
+        userpresets::COMMANDS,
+        chanstate::COMMANDS,
+        patterns::COMMANDS,
+        jobs::COMMANDS,
+        midiio::COMMANDS,
+        perform::COMMANDS,
+        clipcursor::COMMANDS,
+        surface::COMMANDS,
+    ]
+    .concat()
+});
+
+/// Native project file extension (JSON inside).
+pub const PROJECT_EXTENSION: &str = "loopproj";
+
+pub const LINKS: &[(&str, &str, &str)] = &[
+    ("help.discord", "Join us on Discord", "https://discord.gg/artcraft"),
+    ("help.website", "LoopCraft website", "https://getartcraft.com/apps/loopcraft"),
+    ("help.artcraft", "ArtCraft", "https://getartcraft.com/"),
+    ("help.apps", "All Crafting Apps", "https://getartcraft.com/apps"),
+    ("help.github", "LoopCraft on GitHub", "https://github.com/storytold/loopcraft"),
+    ("help.index", "Help index", "https://github.com/storytold/loopcraft#readme"),
+    ("help.whatsNew", "What's new", "https://github.com/storytold/loopcraft/releases"),
+    ("help.tutorials", "Tutorials", "https://github.com/storytold/loopcraft/tree/main/docs/manual"),
+];
+
+/// The most bytes read from one file: more is no project, sample or SoundFont, and may not fit in memory.
+const MAX_FILE_BYTES: u64 = 1 << 31;
+
+/// Reads a whole file a user, an agent or a project named. Only a regular file of a size that
+/// fits is read: a device (`CON`, `/dev/zero`), a pipe or a folder is an error, never a read
+/// that does not end or a buffer that does not fit.
+pub(crate) fn read_file(path: impl AsRef<std::path::Path>) -> std::io::Result<Vec<u8>> {
+    let refuse = |why: &str| Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, why));
+    match std::fs::metadata(&path)? {
+        meta if !meta.is_file() => refuse("not a file"),
+        meta if meta.len() > MAX_FILE_BYTES => refuse("the file is too large to load"),
+        _ => std::fs::read(path),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Error {
+    UnknownCommand(String),
+    /// A parameter is missing, of the wrong type or out of range.
+    BadParam(String),
+    /// The addressed channel, pattern, note, clip, insert or effect doesn't exist.
+    NotFound(String),
+    Io(String),
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Error::UnknownCommand(id) => write!(f, "unknown command '{id}'"),
+            Error::BadParam(m) => write!(f, "bad parameter: {m}"),
+            Error::NotFound(m) => write!(f, "not found: {m}"),
+            Error::Io(m) => write!(f, "{m}"),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+pub type Result<T> = std::result::Result<T, Error>;
+
+/// The colour theme. Serde data like the rest of the view, so agents can read and set it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    /// (A theme of earlier versions, Slate, is Charcoal now: files that name it load.)
+    #[default]
+    #[serde(alias = "slate")]
+    Charcoal,
+    Dark,
+    Light,
+}
+
+impl Theme {
+    pub const ALL: [Theme; 3] = [Theme::Charcoal, Theme::Dark, Theme::Light];
+
+    /// The one after this in [`Theme::ALL`], round to the first.
+    pub fn next(self) -> Theme {
+        let at = Theme::ALL.iter().position(|t| *t == self).unwrap_or(0);
+        Theme::ALL.get(at + 1).copied().unwrap_or(Theme::Charcoal)
+    }
+}
+
+/// Which windows are open. Serde data so agents can read and drive it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct View {
+    pub browser: bool,
+    pub channel_rack: bool,
+    pub piano_roll: bool,
+    pub playlist: bool,
+    pub mixer: bool,
+    pub about: bool,
+    /// The welcome window: where to start, what was open before and where to learn.
+    pub welcome: bool,
+    pub theme: Theme,
+    /// The settings window: closed, or open on this tab.
+    pub settings: Option<prefs::Tab>,
+    /// The export dialog: closed, or open on these options.
+    pub export: Option<package::RenderOptions>,
+    /// The MIDI import dialog: closed, or open on a file and these options.
+    pub midi_import: Option<midiio::Dialog>,
+    /// The list of controller links, and the on-screen keyboard and pads.
+    pub remote_control: bool,
+    pub touch_controller: bool,
+    /// Tools ▸ Control creator: the control surface, where its controls are added, named and linked.
+    pub control_creator: bool,
+    /// The pickers and the smaller tool windows.
+    pub tools: views::Tools,
+    /// The file settings, the plugin manager or the background options: closed, or the one that is open.
+    pub workspace: Option<workspace::Window>,
+    /// The riff machine and the chord progression tool, and what the Patterns menu asks of the
+    /// playlist and the browser.
+    pub composer: composer::State,
+    /// The audio editor: the sampler channel it is open on, its selection and its settings.
+    pub audio_editor: audioedit::State,
+    /// The playlist's time selection and tool, and what its commands ask of the playlist.
+    pub arrange: arrange::State,
+    /// Instrument windows show the channel's note settings under the instrument's own.
+    pub channel_settings: bool,
+    /// The piano roll's switches, its time selection and its tool dialog.
+    pub piano: pianoroll::State,
+    /// How wide the mixer draws its strips.
+    pub mixer_layout: MixerLayout,
+    /// The channel rack's selected channels and the group it shows.
+    pub rack: steps::State,
+    /// The automation editor and the automation clip properties.
+    pub automation: autoedit::State,
+    /// How the workspace windows are laid out, which of them float, where and whether folded.
+    pub layout: views::Layout,
+    pub floating: views::Floating,
+    pub frames: views::Frames,
+    /// What edits snap to.
+    pub snap: views::Snap,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View {
+            browser: true,
+            channel_rack: true,
+            piano_roll: false,
+            playlist: true,
+            // (Under the channel rack on the tiled desk.)
+            mixer: true,
+            about: false,
+            welcome: false,
+            theme: Theme::default(),
+            settings: None,
+            export: None,
+            midi_import: None,
+            remote_control: false,
+            touch_controller: false,
+            control_creator: false,
+            tools: views::Tools::default(),
+            workspace: None,
+            composer: composer::State::default(),
+            audio_editor: audioedit::State::default(),
+            arrange: arrange::State::default(),
+            channel_settings: false,
+            piano: pianoroll::State::default(),
+            mixer_layout: MixerLayout::default(),
+            rack: steps::State::default(),
+            automation: autoedit::State::default(),
+            layout: views::Layout::default(),
+            floating: views::Floating::default(),
+            frames: views::Frames::default(),
+            snap: views::Snap::default(),
+        }
+    }
+}
+
+/// Guards a selection that names things by their place in the project (clips, notes, effect slots)
+/// or by ids the project hands out again: it keeps the project the selection was made or last
+/// brought in line with, so that its holder can tell when what it points into was changed behind
+/// its back (an undo, a redo, a command from elsewhere) and let go rather than act on what took
+/// those places.
+#[derive(Clone, Default)]
+pub struct Held(Option<Arc<Project>>);
+
+impl Held {
+    /// The project as it was when the selection was last kept, when it is another one by now.
+    /// The selection counts as kept for the project as it is now.
+    pub fn changed(&mut self, now: &Arc<Project>) -> Option<Arc<Project>> {
+        self.0.replace(now.clone()).filter(|then| !Arc::ptr_eq(then, now))
+    }
+
+    /// Whether the part of the project the selection points into is no longer what it was when the
+    /// selection was last kept: `same` compares that part of the project then and now.
+    pub fn stale(&mut self, now: &Arc<Project>, same: impl FnOnce(&Project, &Project) -> bool) -> bool {
+        self.changed(now).is_some_and(|then| !same(&then, now))
+    }
+
+    /// The holder has brought the selection in line with the project as it is now.
+    pub fn keep(&mut self, now: &Arc<Project>) {
+        self.0 = Some(now.clone());
+    }
+}
+
+/// Drops the note lists that hold nothing: a channel without notes in a pattern is one the
+/// pattern does not list. Kept true of every project a session holds, so that a command which
+/// only looked at a channel's notes, or took the last of them away, leaves the project as one
+/// that never had them.
+fn prune(project: &mut Arc<Project>) {
+    if project.patterns.iter().any(|pattern| pattern.notes.values().any(Vec::is_empty)) {
+        for pattern in &mut Arc::make_mut(project).patterns {
+            pattern.notes.retain(|_, notes| !notes.is_empty());
+        }
+    }
+    // A copied plugin plays a copy of its own.
+    if !project.uids_given() {
+        Arc::make_mut(project).give_uids();
+    }
+}
+
+const UNDO_LIMIT: usize = 200;
+pub const DEFAULT_SAMPLE_RATE: f32 = 48000.0;
+
+pub struct Session {
+    pub project: Arc<Project>,
+    /// Earlier states, oldest first, each with the label of the command that left it.
+    undo: Vec<(Arc<Project>, &'static str)>,
+    redo: Vec<(Arc<Project>, &'static str)>,
+    /// Shared with the audio callback.
+    pub renderer: Arc<Mutex<Renderer>>,
+    bank: Arc<SampleBank>,
+    /// The stretched sampler audio waiting to be made for the renderer.
+    restretch: Arc<Mutex<stretch::Restretch>>,
+    /// Selected pattern, channel and mixer insert.
+    pub pattern: usize,
+    pub channel: usize,
+    pub insert: usize,
+    pub song_mode: bool,
+    pub metronome: bool,
+    /// The region (start, end) in ticks that song-mode playback loops over.
+    pub loop_range: Option<(u32, u32)>,
+    /// The computer keyboard plays the selected channel.
+    pub typing_keyboard: bool,
+    /// With Record armed, Play also captures the audio input into the playlist.
+    pub record_audio: bool,
+    /// The live audio input is passed on to the output (through the mixer track the
+    /// preferences name). Never remembered: a microphone left open beside speakers feeds back.
+    pub monitor_input: bool,
+    /// How recording behaves (the Options menu's switches), and the recording in progress.
+    pub record: recopts::RecordOptions,
+    pub live: recopts::Live,
+    /// MIDI remote control and output: the switches, the last tweaked parameter, what waits for a controller.
+    pub controllers: controllers::Controllers,
+    pub view: View,
+    pub path: Option<String>,
+    pub dirty: bool,
+    /// Bumped on every project change; UIs cache against it.
+    pub revision: u64,
+    last_drag: Option<String>,
+    /// Clock readings of the current run of tempo taps.
+    pub(crate) taps: Vec<f64>,
+    /// The revision the recovery copy holds.
+    pub(crate) autosaved: Option<u64>,
+    /// Notes cut or copied in the piano roll.
+    pub(crate) clipboard: Vec<loopcraft_project::Note>,
+    /// The steps of a channel rack row taken by `step.copyRow`.
+    pub(crate) steps: Vec<loopcraft_project::Note>,
+    /// Clips cut or copied in the playlist.
+    pub(crate) clips: arrange::Clipboard,
+    /// The effect slot copied in the mixer.
+    pub(crate) effect_clip: Option<loopcraft_project::EffectSlot>,
+    /// The commands that ran last, oldest first (Options ▸ Debugging log).
+    pub(crate) log: std::collections::VecDeque<views::LogEntry>,
+    /// What scripts answered, and the macro being recorded (View ▸ Script output).
+    pub(crate) scripts: scripts::Console,
+    /// The project the rack's selection (channel ids) was last checked against.
+    rack_held: Held,
+    /// The most frames an export or a render to audio makes at once: a longer range is refused
+    /// with an error rather than rendered for hours into memory the machine may not have.
+    pub render_limit: usize,
+    /// Projects opened and saved here go on the user's list of recent ones (File ▸ Recent). For
+    /// hosts with a real user: a headless run leaves the list alone.
+    pub keep_recent: bool,
+    /// Exports and bounces running in the background ([`Session::poll_jobs`] carries them on).
+    pub jobs: jobs::Jobs,
+    /// The audio editor's edits not yet applied, and its clipboard.
+    pub(crate) editing: audiochain::Editing,
+    /// Performance mode: on or off, the launch quantisation, the clips' launch modes, the take.
+    pub perform: perform::State,
+}
+
+impl Default for Session {
+    fn default() -> Self {
+        Session::new(Project::default())
+    }
+}
+
+impl Session {
+    pub fn new(mut project: Project) -> Self {
+        autoedit::restore_placement_modes(&mut project);
+        let mut project = Arc::new(project);
+        prune(&mut project);
+        let bank = Arc::new(SampleBank::new());
+        let mut s = Session {
+            renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
+            project,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            bank,
+            restretch: Arc::default(),
+            pattern: 0,
+            channel: 0,
+            insert: 0,
+            song_mode: false,
+            metronome: false,
+            loop_range: None,
+            typing_keyboard: true,
+            record_audio: false,
+            monitor_input: false,
+            record: recopts::RecordOptions::default(),
+            live: recopts::Live::default(),
+            controllers: controllers::Controllers::default(),
+            view: View::default(),
+            path: None,
+            dirty: false,
+            revision: 0,
+            last_drag: None,
+            taps: Vec::new(),
+            autosaved: None,
+            clipboard: Vec::new(),
+            steps: Vec::new(),
+            clips: arrange::Clipboard::default(),
+            effect_clip: None,
+            log: std::collections::VecDeque::new(),
+            scripts: scripts::Console::default(),
+            rack_held: Held::default(),
+            render_limit: loopcraft_audio::MAX_RENDER_FRAMES,
+            keep_recent: false,
+            jobs: jobs::Jobs::default(),
+            editing: audiochain::Editing::default(),
+            perform: perform::State::default(),
+        };
+        s.load_samples();
+        s.sync();
+        s
+    }
+
+    /// Runs `f` on the renderer (a poisoned lock is recovered: the renderer holds no invariants a
+    /// panic could break beyond a glitched block). The audio callback plays a fade to silence for
+    /// as long as this holds the renderer, so `f` reads, sets or swaps and leaves: what takes
+    /// time or memory is made before and freed after (hand it out of `f` for that).
+    pub fn with_renderer<T>(&self, f: impl FnOnce(&mut Renderer) -> T) -> T {
+        f(&mut self.renderer.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    /// Copy-on-write access for commands; [`Session::execute`] turns the change into an undo step.
+    pub(crate) fn edit(&mut self) -> &mut Project {
+        Arc::make_mut(&mut self.project)
+    }
+
+    pub fn play_mode(&self) -> PlayMode {
+        if self.song_mode { PlayMode::Song } else { PlayMode::Pattern(self.pattern) }
+    }
+
+    /// Pushes the project, sample bank and play mode to the renderer: what the project needs is
+    /// made between two short holds of it, and what it replaces is freed after the second.
+    /// Stretched sampler audio and reverb impulse responses the project newly asks for follow
+    /// from a worker: until they are there, the renderer plays what it has.
+    pub(crate) fn sync(&mut self) {
+        let last = |len: usize| len.saturating_sub(1);
+        self.pattern = self.pattern.min(last(self.project.patterns.len()));
+        self.channel = self.channel.min(last(self.project.channels.len()));
+        self.insert = self.insert.min(last(self.project.mixer.len()));
+        // Channels came or went, by whatever path: the id of one that is gone may be handed out
+        // again, and must not come back selected.
+        let ids = |project: &Project| project.channels.iter().map(|c| c.id).collect::<Vec<_>>();
+        if self.rack_held.stale(&self.project, |then, now| ids(then) == ids(now)) {
+            let now = ids(&self.project);
+            self.view.rack.selected.retain(|id| now.contains(id));
+        }
+        audioedit::check(self);
+        let (project, bank, mode, metronome) = (self.project.clone(), self.bank.clone(), self.play_mode(), self.metronome);
+        let lead_in = self.lead_in();
+        let performing = (self.perform.on, f64::from(self.perform.home));
+        let monitor = self.monitor_input.then(|| prefs::with(|p| p.monitor_track as usize));
+        // Staged again while what it was staged from was swapped out meanwhile (plugins the worker
+        // finished loading, which plan other delays; a device that opened at another rate).
+        let (stretched, impulses, (hosts, rate), _replaced) = loop {
+            let (basis, pos) = self.with_renderer(|r| (r.basis(), r.pos_ticks()));
+            // shortcut: the loop marker ahead is looked for here, after a command; a song left to wrap
+            // round by itself past its last loop marker passes the first until the next command.
+            // Follow the playhead from the host's frame if that shows.
+            let (loop_range, mut staged) = (self.looped(pos), Some(basis.stage(project.clone())));
+            let installed = self.with_renderer(|r| {
+                let staged = staged.take_if(|staged| r.current(staged))?;
+                r.metronome = metronome;
+                r.set_monitor(monitor);
+                r.lead_in = lead_in;
+                r.set_loop(loop_range);
+                r.mode = mode;
+                r.perform(performing.0, performing.1);
+                Some((r.stretched(), r.impulses(), (r.hosts(), r.sample_rate()), (r.install(staged), r.set_bank(bank.clone()))))
+            });
+            if let Some(installed) = installed {
+                break installed;
+            }
+            // (The stale staging goes here, off the renderer's lock.)
+            drop(staged);
+        };
+        if !stretched.fits(&project, &bank) || !impulses.fits(&project, &bank) || !hosts.fits(&project, rate) {
+            stretch::restretch(&self.restretch, &self.renderer, project, bank);
+        }
+    }
+
+    /// The region song-mode playback goes round with the playhead at `tick`: the one the user
+    /// set, else the one the loop marker ahead makes with the marker before it.
+    pub fn looped(&self, tick: f64) -> Option<(u32, u32)> {
+        self.loop_range.or_else(|| self.project.marker_loop(tick))
+    }
+
+    /// Seconds from the start of what plays (the pattern, or the song with its tempo automation) to `tick`.
+    pub fn secs_at(&self, tick: f64) -> f64 {
+        if self.song_mode { loopcraft_audio::song_secs(&self.project, tick) } else { tick * loopcraft_audio::ticks_to_secs(&self.project, 1) }
+    }
+
+    /// Decodes every file a plugin plays (audio, a SoundFont for its player, a convolution
+    /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
+    /// silent (a reverb plays its synthesised space) and are reported, never fatal.
+    pub(crate) fn load_samples(&mut self) -> Vec<String> {
+        let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
+        let project = self.project.clone();
+        for (plugin, path) in project.plugins().flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
+            let font = plugin.kind == PluginKind::SoundFont;
+            // (A file that several pads or channels play is read, and reported, once.)
+            if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
+                continue;
+            }
+            let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let loaded = crate::read_file(path).map_err(|e| e.to_string()).and_then(|bytes| {
+                if font {
+                    loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed))
+                } else {
+                    // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
+                    let markers = loopcraft_audiofile::wav_markers(&bytes);
+                    loopcraft_audiofile::decode(bytes, ext.as_deref()).map(|buf| self.add_marked_sample(path, buf, markers))
+                }
+                .map_err(|e| e.to_string())
+            });
+            if let Err(e) = loaded {
+                problems.push(format!("{path}: {e}"));
+            }
+        }
+        problems
+    }
+
+    /// [`Session::load_samples`], and then a warning for each impulse response of `plugins` (the
+    /// effects an operation just gave a file, or those of a project just opened) that cannot be
+    /// played, or not at the output's rate, whether its file was read now or was in the bank
+    /// already. A file is reported once.
+    pub(crate) fn load_impulses(&mut self, plugins: &[Plugin]) -> Vec<String> {
+        let mut problems = self.load_samples();
+        let rate = self.with_renderer(|r| r.sample_rate()) as u32;
+        for path in plugins.iter().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
+            let told = format!("{path}: ");
+            let why = self.bank.get(path).and_then(|audio| {
+                loopcraft_audio::unplayable_impulse(audio).or_else(|| {
+                    loopcraft_audio::impulse_rate_problem(audio.sample_rate, rate).map(|why| format!("{why}; the synthesised space plays"))
+                })
+            });
+            if let Some(why) = why
+                && !problems.iter().any(|p| p.starts_with(&told))
+            {
+                problems.push(format!("{told}{why}"));
+            }
+        }
+        problems
+    }
+
+    /// Registers decoded audio under `name` (the web app and tests have no file system).
+    pub fn add_sample(&mut self, name: &str, buf: AudioBuffer) {
+        self.add_marked_sample(name, buf, Vec::new());
+    }
+
+    /// [`Session::add_sample`] with the frames marked in the audio (a WAV file's cue points),
+    /// where a Slicer in Markers mode cuts it.
+    pub fn add_marked_sample(&mut self, name: &str, buf: AudioBuffer, mut markers: Vec<usize>) {
+        let bank = Arc::make_mut(&mut self.bank);
+        // The Slicer cuts at the transients: they are found here, once, not while notes play.
+        bank.onsets.insert(name.to_string(), loopcraft_dsp::onsets(&buf).into());
+        markers.sort_unstable();
+        markers.dedup();
+        if markers.is_empty() {
+            bank.markers.remove(name);
+        } else {
+            bank.markers.insert(name.to_string(), markers.into());
+        }
+        bank.insert(name.to_string(), Arc::new(buf));
+    }
+
+    pub fn sample(&self, name: &str) -> Option<&Arc<AudioBuffer>> {
+        self.bank.get(name)
+    }
+
+    /// Registers a parsed SoundFont under `name`, as [`Session::add_sample`] does audio.
+    pub fn add_soundfont(&mut self, name: &str, font: SoundFont) {
+        Arc::make_mut(&mut self.bank).fonts.insert(name.to_string(), Arc::new(font));
+    }
+
+    pub fn soundfont(&self, name: &str) -> Option<&Arc<SoundFont>> {
+        self.bank.fonts.get(name)
+    }
+
+    /// The decoded audio and SoundFonts the project plays, as the renderer has them.
+    pub fn bank(&self) -> Arc<SampleBank> {
+        self.bank.clone()
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.undo.is_empty()
+    }
+
+    /// What can be undone (oldest first) and redone (next first), by command label.
+    pub fn history(&self) -> (Vec<&'static str>, Vec<&'static str>) {
+        (self.undo.iter().map(|e| e.1).collect(), self.redo.iter().rev().map(|e| e.1).collect())
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
+
+    pub(crate) fn step_history(&mut self, back: bool) -> bool {
+        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
+        let Some((p, label)) = from.pop() else { return false };
+        // The focus is an index: it follows its channel to where the step leaves it.
+        let focus = self.project.channels.get(self.channel).map(|c| c.id);
+        self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
+        to.push((std::mem::replace(&mut self.project, p), label));
+        self.dirty = true;
+        midiio::forget_places(self);
+        true
+    }
+
+    /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
+    /// repaired in it and which of its samples did not load.
+    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
+        // Whatever the project came from, it is held to what the commands keep true of it.
+        let mut warnings = project.sanitise();
+        autoedit::restore_placement_modes(&mut project);
+        self.perform = perform::State::default();
+        self.with_renderer(|r| {
+            r.perform(false, 0.0);
+            r.stop();
+        });
+        self.cancel_placing_jobs();
+        self.project = Arc::new(project);
+        prune(&mut self.project);
+        self.undo.clear();
+        self.redo.clear();
+        self.path = path;
+        self.dirty = false;
+        self.controllers.forget();
+        (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
+        // The tool in hand is the user's, not the project's.
+        self.view.arrange = self.view.arrange.kept();
+        self.view.rack = steps::State::default();
+        midiio::forget_places(self);
+        autoedit::forget(self);
+        // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
+        let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
+        warnings.extend(self.load_impulses(&reverbs));
+        warnings
+    }
+
+    /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
+    /// in `params` to merge a continuous gesture (a knob drag) into one undo step.
+    pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let result = self.run(id, params);
+        if result.is_ok() {
+            controllers::tweaked(self, id, params);
+        }
+        views::record(&mut self.log, id, params, result.as_ref().err());
+        scripts::capture(self, id, params, result.is_ok());
+        result
+    }
+
+    fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
+        let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+        let (before, selected) = (self.project.clone(), (self.pattern, self.channel, self.insert));
+        let result = (cmd.run)(self, params);
+        if result.is_err() {
+            // The selection goes back with the project: it may name what the command made before it failed.
+            (self.project, (self.pattern, self.channel, self.insert)) = (before, selected);
+            return result;
+        }
+        // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
+        let pass = autoedit::follow(self, id, params, &before);
+        if !Arc::ptr_eq(&before, &self.project) {
+            prune(&mut self.project);
+            midiio::follow_channel(self);
+        }
+        // A command that took the project to edit and left it as it was has changed nothing: no
+        // undo step, no unsaved work. (The whole project is compared, but only after the copy the
+        // edit made of it anyway, and only as far as the first difference.) Effects that are the
+        // same but not the same ones (a paste over its like, a copy moved past its original) are
+        // a change: the renderer tells them apart.
+        if !Arc::ptr_eq(&before, &self.project) && *before == *self.project && loopcraft_project::same_effects(&before, &self.project) {
+            self.project = before.clone();
+        }
+        if !Arc::ptr_eq(&before, &self.project) {
+            if cmd.history {
+                let drag = pass.or_else(|| params.get("drag").and_then(Value::as_str).map(|d| format!("{id}:{d}")));
+                if drag.is_none() || drag != self.last_drag {
+                    self.undo.push((before, cmd.label));
+                    if self.undo.len() > UNDO_LIMIT {
+                        self.undo.remove(0);
+                    }
+                    self.last_drag = drag;
+                } else if self.undo.last().is_some_and(|(began, _)| **began == *self.project) {
+                    // The gesture is back where it began: its step would undo nothing. What it
+                    // does next starts a step again.
+                    self.undo.pop();
+                    self.last_drag = None;
+                }
+                self.redo.clear();
+                self.dirty = true;
+            }
+            self.revision += 1;
+        }
+        self.sync();
+        result
+    }
+
+    /// The engine half of the control protocol (`engine.execute`, `engine.commands`,
+    /// `engine.inspect`), shared by the running app and the headless MCP server. `None` when
+    /// `method` isn't an engine method.
+    pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
+        // A host with no frames of its own (the headless MCP server) carries its jobs on here.
+        self.poll_jobs();
+        Some(match method {
+            "engine.execute" => match p.get("command").and_then(Value::as_str) {
+                Some(command) => self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string()),
+                None => Err("'command' is required".into()),
+            },
+            "engine.commands" => Ok(COMMANDS
+                .iter()
+                .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "scope": c.scope, "params": c.params}))
+                .collect()),
+            "engine.inspect" => Ok(self.inspect()),
+            _ => return None,
+        })
+    }
+
+    /// Everything an agent needs to verify its work without a screenshot.
+    pub fn inspect(&self) -> Value {
+        // Room for the meters and the scope is made here, not while the renderer is held.
+        let mut heard =
+            Snapshot { peaks: Vec::with_capacity(self.project.mixer.len().max(1)), scope: Vec::with_capacity(128), ..Snapshot::default() };
+        self.with_renderer(|r| r.snapshot(&mut heard));
+        let Snapshot { playing, tick: pos, peaks, lanes, load, voices, .. } = heard;
+        json!({
+            "project": &*self.project,
+            "selection": {"pattern": self.pattern, "channel": self.channel, "insert": self.insert},
+            "transport": {"playing": playing, "tick": pos, "mode": if self.song_mode { "song" } else { "pattern" }, "loop": self.looped(pos).map(|(start, end)| json!({"start": start, "end": end})), "metronome": self.metronome, "typing_keyboard": self.typing_keyboard, "song_ticks": self.project.song_len(), "song_secs": loopcraft_audio::song_secs(&self.project, f64::from(self.project.song_len())), "pattern_ticks": self.project.pattern_len(self.pattern)},
+            "options": self.options(),
+            "controllers": &self.controllers,
+            "view": &self.view,
+            "file": {"path": &self.path, "dirty": self.dirty, "can_undo": self.can_undo(), "can_redo": self.can_redo(), "revision": self.revision},
+            "meters": peaks,
+            "monitor": {"load": load.average, "peak": load.peak, "memory_mb": memory_mb(), "dropouts": load.dropouts(), "voices": voices},
+            "jobs": self.jobs(),
+            "perform": perform::inspect(self, &lanes),
+        })
+    }
+}
+
+/// The memory the app holds (its resident set) in MB, where the standard library can read it:
+/// Linux and Android (`/proc/self/status`). `None` elsewhere: those ask for a system call, which
+/// takes `unsafe` code or another dependency.
+pub fn memory_mb() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let kb: f64 = status.lines().find_map(|line| line.strip_prefix("VmRSS:"))?.trim().trim_end_matches("kB").trim().parse().ok()?;
+    Some(kb / 1024.0)
+}
+
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_audioedit;
+#[cfg(test)]
+mod tests_extras;
+#[cfg(test)]
+mod tests_jobs;
+#[cfg(test)]
+mod tests_realtime;

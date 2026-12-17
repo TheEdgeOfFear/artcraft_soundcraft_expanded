@@ -1,0 +1,513 @@
+//! Performance mode: the playlist played live. Each playlist track is a lane of clips to launch,
+//! and the song's clips are its slots, in columns by where they start, so a column is a scene
+//! ([`Grid`]). What plays, what waits and when a lane switches is the renderer's
+//! ([`loopcraft_audio::perform`]); what is chosen here (performance mode on or off, the launch
+//! quantisation, each clip's launch mode, the take being recorded, the MIDI channel whose notes
+//! launch the pads) is the session's and is not saved with the project.
+//!
+//! Entering performance mode puts the transport on the first bar line after the song: the
+//! performance runs on from there, and a take (`perform.record`, "capture the jam") is written
+//! into the playlist where it was played, every pass of a launched clip a clip of its own, as one
+//! undo step when the take ends.
+
+use std::collections::BTreeMap;
+
+use loopcraft_audio::PlayMode;
+use loopcraft_audio::perform::{Lane, MAX_PASSES, Pass};
+pub use loopcraft_project::perform::{LaunchMode, Quantize};
+use loopcraft_project::{Clip, ClipSource, MAX_TICK, Project, Tick};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::commands::{Command, cmd, flag, missing, whole};
+use crate::{Error, Result, Session};
+
+const ON: &str = "on? (toggles when omitted)";
+
+pub const COMMANDS: &[Command] = &[
+    cmd("perform.toggle", "Performance mode", "Tools/Performance mode", "", ON, |s, p| {
+        let on = flag(p, "on").unwrap_or(!s.perform.on);
+        toggle(s, on)
+    }),
+    cmd(
+        "perform.launch",
+        "Launch clip",
+        "",
+        "",
+        "clip | track, slot (a column of the grid), release? (its pad was let go: a gate clip stops)",
+        launch,
+    ),
+    cmd("perform.stop", "Stop track", "", "", "track? (every track when omitted)", stop),
+    cmd("perform.scene", "Launch scene", "", "", "slot (a column of the grid)", scene),
+    cmd("perform.quantize", "Launch quantisation", "", "", "value (none|beat|bar|2bars|4bars)", quantize),
+    cmd("perform.mode", "Clip launch mode", "", "", "clip, mode (trigger|gate|retrigger|loop)", mode),
+    cmd("perform.record", "Record the performance", "", "", ON, record),
+    cmd("perform.midi", "MIDI channel of the pads", "", "", "channel (1–16; 0 for none)", midi),
+    cmd("tools.performanceMode", "Prepare for performance mode", "Tools/Macros/Prepare for performance mode", "", "", prepare),
+];
+
+/// The lowest note that launches a pad from a MIDI controller; each track takes the next eight.
+pub const MIDI_FIRST: u8 = 36;
+pub const MIDI_ROW: usize = 8;
+/// The most clips one take writes.
+const MAX_TAKE: usize = 4096;
+
+/// What the session keeps of performance mode; `perform` in `engine.inspect`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct State {
+    pub on: bool,
+    pub quantize: Quantize,
+    /// Each clip's launch mode, by its place in the project's clips: loop for one not listed.
+    pub modes: BTreeMap<usize, LaunchMode>,
+    /// The song tick the take being recorded began at.
+    pub take: Option<f64>,
+    /// The song tick the performance began at, and the transport goes back to.
+    pub home: Tick,
+    /// The MIDI channel (0–15) whose notes launch the pads.
+    pub midi: Option<u8>,
+}
+
+impl State {
+    pub fn mode(&self, clip: usize) -> LaunchMode {
+        self.modes.get(&clip).copied().unwrap_or_default()
+    }
+}
+
+/// The pads: the playlist tracks that hold clips to launch (rows), the ticks those clips start at
+/// (columns, each a scene), and the clip in each place (the first of the playlist's, where two lie
+/// there). Automation clips, and the clips a frozen track's audio stands for, are no pads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Grid {
+    pub tracks: Vec<usize>,
+    pub columns: Vec<Tick>,
+    cells: Vec<Option<usize>>,
+}
+
+impl Grid {
+    pub fn of(project: &Project) -> Grid {
+        let pads: Vec<(usize, &Clip)> =
+            project.clips.iter().enumerate().filter(|(_, c)| !matches!(c.source, ClipSource::Automation { .. }) && !c.frozen_original()).collect();
+        let sorted = |mut list: Vec<u32>| {
+            list.sort_unstable();
+            list.dedup();
+            list
+        };
+        let tracks: Vec<usize> = sorted(pads.iter().map(|(_, c)| c.track as u32).collect()).into_iter().map(|t| t as usize).collect();
+        let columns = sorted(pads.iter().map(|(_, c)| c.start).collect());
+        let mut cells = vec![None; tracks.len() * columns.len()];
+        // The last written is the first in the playlist.
+        for (i, c) in pads.iter().rev() {
+            if let (Ok(row), Ok(column)) = (tracks.binary_search(&c.track), columns.binary_search(&c.start))
+                && let Some(cell) = cells.get_mut(row * columns.len() + column)
+            {
+                *cell = Some(*i);
+            }
+        }
+        Grid { tracks, columns, cells }
+    }
+
+    /// The clip in row `row`, column `column`.
+    pub fn cell(&self, row: usize, column: usize) -> Option<usize> {
+        self.cells.get(row.checked_mul(self.columns.len())?.checked_add(column).filter(|_| column < self.columns.len())?).copied().flatten()
+    }
+
+    /// The clip of playlist track `track` in column `column`.
+    pub fn slot(&self, track: usize, column: usize) -> Option<usize> {
+        self.cell(self.tracks.binary_search(&track).ok()?, column)
+    }
+
+    /// The pad a MIDI note launches: from [`MIDI_FIRST`] on, a row of [`MIDI_ROW`] per track,
+    /// the first columns of each. (Track and column, for `perform.launch`.)
+    pub fn pad(&self, key: u8) -> Option<(usize, usize)> {
+        let at = usize::from(key.checked_sub(MIDI_FIRST)?);
+        let (track, column) = (*self.tracks.get(at / MIDI_ROW)?, at % MIDI_ROW);
+        self.slot(track, column).map(|_| (track, column))
+    }
+}
+
+/// Fails unless performance mode is on.
+fn performing(s: &Session) -> Result<()> {
+    if s.perform.on { Ok(()) } else { Err(Error::BadParam("performance mode is off: perform.toggle turns it on".into())) }
+}
+
+/// A whole number the command must have.
+fn needed(p: &Value, key: &str) -> Result<usize> {
+    p.get(key).and_then(whole).ok_or_else(|| Error::BadParam(format!("'{key}' (a whole number) is required")))
+}
+
+/// A word of `T` (`value`, `mode`): what serde reads it as.
+pub(crate) fn word<T: serde::de::DeserializeOwned>(p: &Value, key: &str, words: &str) -> Result<T> {
+    serde_json::from_value(p.get(key).cloned().unwrap_or_default()).map_err(|_| Error::BadParam(format!("'{key}' is one of {words}")))
+}
+
+fn toggle(s: &mut Session, on: bool) -> Result<Value> {
+    if on != s.perform.on {
+        if on {
+            let home = s.project.bars().ceil(s.project.song_len());
+            (s.song_mode, s.perform.on, s.perform.home) = (true, true, home);
+            s.with_renderer(|r| {
+                r.mode = PlayMode::Song;
+                r.perform(true, f64::from(home));
+                r.seek(f64::from(home));
+            });
+        } else {
+            // A take being recorded ends with the performance.
+            let written = end_take(s);
+            s.perform.on = false;
+            s.with_renderer(|r| {
+                r.perform(false, 0.0);
+                r.stop();
+            });
+            return Ok(json!({"on": false, "written": written}));
+        }
+    }
+    Ok(json!({"on": s.perform.on, "home": s.perform.home}))
+}
+
+/// The clip a command names: `clip`, or `track` and `slot`.
+fn clip_of(s: &Session, p: &Value) -> Result<(usize, usize)> {
+    let clip = match p.get("clip") {
+        Some(_) => needed(p, "clip")?,
+        None => {
+            let (track, slot) = (needed(p, "track")?, needed(p, "slot")?);
+            Grid::of(&s.project).slot(track, slot).ok_or_else(|| Error::NotFound(format!("no clip on track {track} in slot {slot}")))?
+        }
+    };
+    let track = s.project.clips.get(clip).filter(|c| !matches!(c.source, ClipSource::Automation { .. })).ok_or_else(|| missing("clip", clip))?.track;
+    Ok((clip, track))
+}
+
+/// Launches the clips (track, clip) together, and starts the transport when it stands. Answers
+/// the line they start at.
+fn go(s: &mut Session, clips: &[(usize, usize)]) -> Option<f64> {
+    s.song_mode = true;
+    let launches: Vec<(usize, usize, LaunchMode)> = clips.iter().map(|&(track, clip)| (track, clip, s.perform.mode(clip))).collect();
+    let quantize = s.perform.quantize;
+    s.with_renderer(|r| {
+        r.mode = PlayMode::Song;
+        let at = launches.iter().fold(None, |at, &(track, clip, mode)| r.launch(track, Some(clip), mode, quantize).or(at));
+        if !r.playing {
+            r.play();
+        }
+        at
+    })
+}
+
+fn launch(s: &mut Session, p: &Value) -> Result<Value> {
+    performing(s)?;
+    let (clip, track) = clip_of(s, p)?;
+    if flag(p, "release") == Some(true) {
+        let gate = s.perform.mode(clip) == LaunchMode::Gate;
+        if gate {
+            s.with_renderer(|r| r.release(track, clip));
+        }
+        return Ok(json!({"clip": clip, "stopped": gate}));
+    }
+    let at = go(s, &[(track, clip)]).ok_or_else(|| missing("track", track))?;
+    Ok(json!({"clip": clip, "track": track, "at": at}))
+}
+
+fn stop(s: &mut Session, p: &Value) -> Result<Value> {
+    performing(s)?;
+    let tracks = match p.get("track") {
+        Some(_) => vec![needed(p, "track")?],
+        None => (0..s.project.tracks.len()).collect(),
+    };
+    let quantize = s.perform.quantize;
+    let at = s.with_renderer(|r| tracks.iter().fold(None, |at, &track| r.launch(track, None, LaunchMode::Loop, quantize).or(at)));
+    Ok(json!({"at": at}))
+}
+
+fn scene(s: &mut Session, p: &Value) -> Result<Value> {
+    performing(s)?;
+    let (slot, grid) = (needed(p, "slot")?, Grid::of(&s.project));
+    let clips: Vec<(usize, usize)> = grid.tracks.iter().filter_map(|&track| Some((track, grid.slot(track, slot)?))).collect();
+    if clips.is_empty() {
+        return Err(missing("slot", slot));
+    }
+    let at = go(s, &clips);
+    Ok(json!({"clips": clips.iter().map(|c| c.1).collect::<Vec<_>>(), "at": at}))
+}
+
+fn quantize(s: &mut Session, p: &Value) -> Result<Value> {
+    s.perform.quantize = word(p, "value", "none, beat, bar, 2bars and 4bars")?;
+    Ok(json!({"value": s.perform.quantize}))
+}
+
+fn mode(s: &mut Session, p: &Value) -> Result<Value> {
+    let (clip, mode) = (needed(p, "clip")?, word::<LaunchMode>(p, "mode", "trigger, gate, retrigger and loop")?);
+    s.project.clips.get(clip).ok_or_else(|| missing("clip", clip))?;
+    s.perform.modes.insert(clip, mode);
+    Ok(json!({"clip": clip, "mode": mode}))
+}
+
+fn record(s: &mut Session, p: &Value) -> Result<Value> {
+    if !flag(p, "on").unwrap_or(s.perform.take.is_none()) {
+        return Ok(json!({"on": false, "written": end_take(s)}));
+    }
+    if s.perform.take.is_none() {
+        let fresh = Vec::with_capacity(MAX_PASSES);
+        let (_before, at) = s.with_renderer(|r| (r.take(true, fresh), r.pos_ticks()));
+        s.perform.take = Some(at);
+    }
+    Ok(json!({"on": true}))
+}
+
+fn midi(s: &mut Session, p: &Value) -> Result<Value> {
+    let channel = needed(p, "channel")?;
+    if channel > 16 {
+        return Err(Error::BadParam("'channel' is 1–16, or 0 for none".into()));
+    }
+    s.perform.midi = channel.checked_sub(1).and_then(|c| u8::try_from(c).ok());
+    Ok(json!({"channel": channel}))
+}
+
+/// Prepares the playlist for performing: every clip loops when launched, every clip starts on
+/// the bar line nearest to it, and performance mode is on.
+fn prepare(s: &mut Session, _: &Value) -> Result<Value> {
+    s.perform.modes.clear();
+    let bars = s.project.bars();
+    // The bar line nearest a clip at the very end of time may lie past it: the clip stays at the end.
+    let snap = |start: Tick| bars.round(start).min(MAX_TICK);
+    let snapped = s.project.clips.iter().filter(|c| snap(c.start) != c.start).count();
+    if snapped > 0 {
+        for clip in &mut s.edit().clips {
+            clip.start = snap(clip.start);
+        }
+    }
+    let mut out = toggle(s, true)?;
+    out["snapped"] = json!(snapped);
+    Ok(out)
+}
+
+/// Ends the take being recorded, if one is: what was performed since it began is written into
+/// the playlist. Answers how many clips that made.
+fn end_take(s: &mut Session) -> usize {
+    let Some(from) = s.perform.take.take() else { return 0 };
+    let mut lanes: Vec<Lane> = Vec::with_capacity(s.project.tracks.len());
+    let (passes, now) = s.with_renderer(|r| {
+        lanes.extend_from_slice(r.lanes());
+        (r.take(false, Vec::new()), r.pos_ticks())
+    });
+    // What still plays has played until now.
+    let playing =
+        lanes.iter().enumerate().filter_map(|(track, lane)| lane.playing.map(|play| Pass { track, clip: play.clip, origin: play.origin, to: now }));
+    let clips = written(&s.project, passes.into_iter().chain(playing), from);
+    let count = clips.len();
+    if count > 0 {
+        s.edit().clips.extend(clips);
+    }
+    count
+}
+
+/// The clips of `passes` from song tick `from` on: one for every time round, on the track it
+/// was performed on.
+fn written(project: &Project, passes: impl Iterator<Item = Pass>, from: f64) -> Vec<Clip> {
+    let tick = |t: f64| t.round().clamp(0.0, f64::from(MAX_TICK)) as Tick;
+    let mut out = Vec::new();
+    for pass in passes {
+        let Some(clip) = project.clips.get(pass.clip) else { continue };
+        let len = f64::from(clip.len.max(1));
+        // A pass that began before the take is written from where the take began.
+        let mut start = pass.origin + ((from - pass.origin) / len).floor().max(0.0) * len;
+        while start < pass.to && out.len() < MAX_TAKE {
+            let (a, b) = (tick(start.max(from)), tick((start + len).min(pass.to)));
+            if b > a {
+                let offset = clip.offset.saturating_add(a.saturating_sub(tick(start)));
+                out.push(Clip { track: pass.track, start: a, len: b - a, offset, muted: false, group: 0, ..clip.clone() });
+            }
+            start += len;
+        }
+    }
+    out
+}
+
+/// `perform` in `engine.inspect`: the state, and the lanes that play or wait (`lanes`, one per
+/// playlist track, as the renderer has them).
+pub(crate) fn inspect(s: &Session, lanes: &[Lane]) -> Value {
+    let busy = lanes.iter().enumerate().filter(|(_, lane)| **lane != Lane::default());
+    let lanes: Vec<Value> = busy
+        .map(|(track, lane)| {
+            let playing = lane.playing.map(|play| json!({"clip": play.clip, "from": play.origin, "mode": play.mode}));
+            json!({"track": track, "playing": playing, "queued": lane.queued.map(|queued| json!({"clip": queued.clip, "at": queued.at}))})
+        })
+        .collect();
+    let mut out = json!(s.perform);
+    out["lanes"] = json!(lanes);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use loopcraft_project::{Note, PPQ};
+
+    use super::*;
+
+    const BAR: u32 = 4 * PPQ;
+
+    fn run(s: &mut Session, id: &str, p: Value) -> Value {
+        s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"))
+    }
+
+    /// A session with two one-bar patterns: A and B on track 0 (bars 1 and 2), A on track 1 (bar 1, a little late).
+    fn session() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "pattern.add", json!({}));
+        let kick = s.project.channels[0].id;
+        let edit = s.edit();
+        for pattern in &mut edit.patterns {
+            pattern.notes.insert(kick, vec![Note::default()]);
+        }
+        for (track, start, pattern) in [(0, 0, 0), (0, BAR, 1), (1, 10, 0)] {
+            run(&mut s, "playlist.addClip", json!({"track": track, "start": start, "len": BAR, "pattern": pattern}));
+        }
+        s
+    }
+
+    fn lanes(s: &Session) -> Vec<Lane> {
+        s.with_renderer(|r| r.lanes().to_vec())
+    }
+
+    /// Plays the session's renderer for `ticks`.
+    fn play(s: &Session, ticks: u32) {
+        s.with_renderer(|r| {
+            let block = 256;
+            let frames = (f64::from(ticks) / (f64::from(s.project.tempo) * f64::from(PPQ) / 60.0) * f64::from(r.sample_rate())) as usize;
+            let mut buf = vec![0.0; block * 2];
+            for _ in 0..frames.div_ceil(block) {
+                r.render(&mut buf);
+            }
+        });
+    }
+
+    #[test]
+    fn prepare_snaps_the_clips_loops_them_and_enters_performance_mode() {
+        let mut s = session();
+        run(&mut s, "perform.mode", json!({"clip": 0, "mode": "trigger"}));
+        let out = run(&mut s, "tools.performanceMode", json!({}));
+        assert_eq!((out["on"].clone(), out["snapped"].clone()), (json!(true), json!(1)));
+        assert_eq!(s.project.clips.iter().map(|c| c.start).collect::<Vec<_>>(), [0, BAR, 0], "the late clip went to its bar line");
+        assert!(s.perform.on && s.perform.modes.is_empty() && s.perform.mode(0) == LaunchMode::Loop && s.song_mode);
+        // The performance starts after the song, and the snap is one step to undo.
+        assert_eq!(s.perform.home, 2 * BAR);
+        assert_eq!(s.with_renderer(|r| r.pos_ticks()), f64::from(2 * BAR));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.clips[2].start, 10);
+        assert!(s.execute("perform.launch", &json!({"clip": 0})).is_ok(), "undo leaves performance mode as it is");
+    }
+
+    #[test]
+    fn a_clip_at_the_end_of_time_is_not_snapped_past_it() {
+        let mut s = session();
+        // Bars of 32 whole notes: the bar line nearest the last tick lies past it.
+        let p = s.edit();
+        (p.beats_per_bar, p.beat_unit) = (32, 1);
+        p.clips[2].start = MAX_TICK - 100;
+        assert!(s.project.bars().round(MAX_TICK - 100) > MAX_TICK, "the case this is about");
+        run(&mut s, "tools.performanceMode", json!({}));
+        assert!(s.project.clips.iter().all(|c| c.start <= MAX_TICK));
+        let mut copy = (*s.project).clone();
+        assert!(copy.sanitise().is_empty(), "a prepared project needs no repair");
+    }
+
+    #[test]
+    fn launches_stops_and_scenes_wait_for_the_quantisation() {
+        let mut s = session();
+        assert!(s.execute("perform.launch", &json!({"clip": 0})).is_err(), "not while performance mode is off");
+        run(&mut s, "tools.performanceMode", json!({}));
+        let home = f64::from(2 * BAR);
+        // The grid: tracks 0 and 1, columns at bars 1 and 2.
+        let grid = Grid::of(&s.project);
+        assert_eq!((grid.tracks.clone(), grid.columns.clone()), (vec![0, 1], vec![0, BAR]));
+        assert_eq!((grid.slot(0, 1), grid.slot(1, 0), grid.slot(1, 1), grid.cell(5, 0)), (Some(1), Some(2), None, None));
+        // A scene launches column 0 on both tracks at the next bar line, and starts the transport.
+        let out = run(&mut s, "perform.scene", json!({"slot": 0}));
+        assert_eq!((out["clips"].clone(), out["at"].clone()), (json!([0, 2]), json!(home)));
+        assert!(s.with_renderer(|r| r.playing));
+        play(&s, PPQ);
+        assert_eq!(lanes(&s)[..2].iter().map(|l| l.playing.map(|p| p.clip)).collect::<Vec<_>>(), [Some(0), Some(2)]);
+        // Track 0 switches to slot 1 at the next bar line; two bars is the next even bar line.
+        run(&mut s, "perform.quantize", json!({"value": "2bars"}));
+        let out = run(&mut s, "perform.launch", json!({"track": 0, "slot": 1}));
+        assert_eq!(out["at"], json!(home + 2.0 * f64::from(BAR)));
+        assert!(lanes(&s)[0].queued.is_some_and(|q| q.clip == Some(1)));
+        run(&mut s, "perform.quantize", json!({"value": "bar"}));
+        let out = run(&mut s, "perform.stop", json!({"track": 1}));
+        assert_eq!(out["at"], json!(home + f64::from(BAR)));
+        play(&s, 2 * BAR);
+        let now = lanes(&s);
+        assert!(now[0].playing.is_some_and(|p| p.clip == 1 && p.origin == home + 2.0 * f64::from(BAR)) && now[1] == Lane::default());
+        // Stop all, at the next bar line.
+        run(&mut s, "perform.stop", json!({}));
+        assert!(lanes(&s)[0].queued.is_some_and(|q| q.clip.is_none()));
+        assert!(s.inspect()["perform"]["lanes"][0]["queued"]["at"].is_number());
+        for bad in [json!({"value": "3bars"}), json!({})] {
+            assert!(s.execute("perform.quantize", &bad).is_err());
+        }
+        assert!(s.execute("perform.scene", &json!({"slot": 9})).is_err() && s.execute("perform.launch", &json!({"clip": 99})).is_err());
+    }
+
+    #[test]
+    fn a_gate_clip_stops_as_its_pad_is_let_go() {
+        let mut s = session();
+        run(&mut s, "perform.toggle", json!({"on": true}));
+        run(&mut s, "perform.mode", json!({"clip": 2, "mode": "gate"}));
+        run(&mut s, "perform.quantize", json!({"value": "none"}));
+        run(&mut s, "perform.launch", json!({"clip": 2}));
+        play(&s, 10);
+        assert!(lanes(&s)[1].playing.is_some());
+        // A loop clip's pad let go leaves it playing; a gate clip's stops it at once.
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        assert_eq!(run(&mut s, "perform.launch", json!({"clip": 0, "release": true}))["stopped"], json!(false));
+        assert_eq!(run(&mut s, "perform.launch", json!({"clip": 2, "release": true}))["stopped"], json!(true));
+        play(&s, 1);
+        assert!(lanes(&s)[1].playing.is_none() && lanes(&s)[0].playing.is_some());
+        assert!(s.execute("perform.mode", &json!({"clip": 0, "mode": "hold"})).is_err());
+    }
+
+    #[test]
+    fn a_take_is_written_into_the_playlist_where_it_played_as_one_step() {
+        let mut s = session();
+        run(&mut s, "tools.performanceMode", json!({}));
+        let (home, clips, steps) = (2 * BAR, s.project.clips.len(), s.history().0.len());
+        run(&mut s, "perform.record", json!({"on": true}));
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        play(&s, BAR + BAR / 2);
+        // Track 0 switches to B at the next bar; track 1 plays A once from there.
+        run(&mut s, "perform.launch", json!({"clip": 1}));
+        run(&mut s, "perform.mode", json!({"clip": 2, "mode": "trigger"}));
+        run(&mut s, "perform.launch", json!({"clip": 2}));
+        play(&s, 2 * BAR);
+        let out = run(&mut s, "perform.record", json!({"on": false}));
+        // A twice (the switch waited for the bar line after), the clip that played once, then B once and a half.
+        let took: Vec<(usize, u32, u32, usize)> = s.project.clips[clips..]
+            .iter()
+            .map(|c| (c.track, c.start - home, c.len, if let ClipSource::Pattern { index } = c.source { index } else { 9 }))
+            .collect();
+        assert_eq!(out["written"], json!(took.len()));
+        assert_eq!(&took[..4], [(0, 0, BAR, 0), (0, BAR, BAR, 0), (1, 2 * BAR, BAR, 0), (0, 2 * BAR, BAR, 1)], "{took:?}");
+        assert!(took.len() == 5 && took[4].0 == 0 && took[4].1 == 3 * BAR && took[4].2 > 0 && took[4].2 < BAR, "{took:?}");
+        assert_eq!(s.history().0.len(), steps + 1, "one undo step");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.clips.len(), clips);
+        // Leaving performance mode stops the lanes and the transport.
+        run(&mut s, "perform.toggle", json!({"on": false}));
+        assert!(!s.perform.on && lanes(&s).iter().all(|l| *l == Lane::default()) && !s.with_renderer(|r| r.playing));
+    }
+
+    #[test]
+    fn midi_notes_land_on_the_pads_in_rows_of_eight() {
+        let mut s = session();
+        run(&mut s, "tools.performanceMode", json!({}));
+        let grid = Grid::of(&s.project);
+        assert_eq!(
+            (grid.pad(36), grid.pad(37), grid.pad(44), grid.pad(45), grid.pad(35), grid.pad(127)),
+            (Some((0, 0)), Some((0, 1)), Some((1, 0)), None, None, None)
+        );
+        run(&mut s, "perform.midi", json!({"channel": 16}));
+        assert_eq!(s.perform.midi, Some(15));
+        run(&mut s, "perform.midi", json!({"channel": 0}));
+        assert!(s.perform.midi.is_none() && s.execute("perform.midi", &json!({"channel": 17})).is_err());
+    }
+}

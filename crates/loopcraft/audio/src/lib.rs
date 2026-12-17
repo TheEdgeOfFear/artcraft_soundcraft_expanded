@@ -1,0 +1,3017 @@
+//! The LoopCraft audio engine: turns a [`Project`] into samples. One [`Renderer`] serves both the
+//! real-time output (the app calls [`Renderer::render`] from the audio callback) and offline export
+//! ([`render_offline`]); they share every code path, so what you hear is what you export.
+//! [`realtime`] is how the callback gets its block without waiting or allocating.
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use loopcraft_dsp::{AudioBuffer, Onset, SoundFont, db_to_gain, note_hz, pan_gains};
+use loopcraft_project::{
+    Bars, Channel, Clip, ClipSource, Insert, MarkerKind, PPQ, PluginKind, Project, STEP, Section, Target, Tick, envelope_controller as ev,
+};
+
+use channel::{Event, MAX_EVENTS, Played, Tone};
+
+mod additive;
+mod analyser;
+pub mod channel;
+mod cost;
+mod fx;
+mod granular;
+pub mod hosted;
+mod impulse;
+mod lofi;
+mod meter;
+mod monitor;
+mod more;
+mod offline;
+mod pdc;
+pub mod perform;
+pub mod realtime;
+mod sculpt;
+mod slicer;
+mod stretch;
+mod strings;
+mod timefx;
+mod vocoder;
+mod voice;
+mod wavetable;
+
+use fx::FxChain;
+pub use hosted::Hosts;
+use hosted::{Note, Touch};
+pub use impulse::{IMPULSE_RATES, Impulses, impulse_rate_problem, unplayable_impulse};
+pub use monitor::{MonitorRing, RING_FRAMES};
+pub use offline::{FxRender, Offline};
+use pdc::{Hold, Pdc};
+pub use realtime::{Basis, Callback, Snapshot, Staged};
+
+/// How many levels a spectrum analyser reports ([`Renderer::spectrum`], [`Snapshot::spectra`]).
+pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
+use realtime::{Live, Scratch};
+pub use slicer::{SLICE_KEYS, slices};
+pub use stretch::Stretched;
+use voice::{Spare, Voice};
+
+/// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
+/// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers
+/// (frames, in order, each once) of the audio the Slicer cuts at.
+#[derive(Clone, Default)]
+pub struct SampleBank {
+    audio: HashMap<String, Arc<AudioBuffer>>,
+    pub fonts: HashMap<String, Arc<SoundFont>>,
+    pub onsets: HashMap<String, Arc<[Onset]>>,
+    pub markers: HashMap<String, Arc<[usize]>>,
+}
+
+impl SampleBank {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl std::ops::Deref for SampleBank {
+    type Target = HashMap<String, Arc<AudioBuffer>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.audio
+    }
+}
+
+impl std::ops::DerefMut for SampleBank {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.audio
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PlayMode {
+    /// Loop one pattern.
+    Pattern(usize),
+    /// Play the playlist.
+    Song,
+}
+
+/// What stands between Play and the song moving (recording's count-in and start on input).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeadIn {
+    #[default]
+    None,
+    /// One bar of metronome clicks at the tempo.
+    Count,
+    /// Whatever the player does first: see [`Renderer::go`].
+    Input,
+}
+
+const MAX_VOICES: usize = 256;
+/// The most keys of a chord an arpeggio runs over.
+const MAX_CHORD: usize = 16;
+/// The most legato notes' glides and filters and slide notes' glides that wait at once for the
+/// voices they take over ([`Handoff`]): every note of a full renderer's worth ([`MAX_VOICES`])
+/// with all it becomes ([`MAX_EVENTS`]). Only those due in the stretch wait there for what a
+/// note becomes on a channel with portamento ([`Waiting`]); past the limit (no song a person
+/// writes) the one due last makes way for an earlier one.
+const MAX_HANDOFFS: usize = MAX_VOICES * MAX_EVENTS;
+/// The most notes a note becomes that wait at once for their frames ([`Waiting`]): a full
+/// renderer's worth ([`MAX_VOICES`]) of notes with all each becomes ([`MAX_EVENTS`]). Past
+/// that, the one due last makes way for an earlier one and is not played, as a note past the
+/// voice limit is not.
+const MAX_WAITING: usize = MAX_VOICES * MAX_EVENTS;
+
+/// What a note becomes on a channel with portamento (an echo, an arpeggio step, the note
+/// itself), waiting for its frame rather than started as the note starts: which held note it
+/// glides into, and so whose filter it takes over, which note a portamento note glides in from,
+/// and which notes the polyphony limit ends, is settled as it sounds, in the order of the
+/// frames of all that waits and all that starts, whatever the size of the blocks. Its frame and
+/// what it plays are fixed as its note starts; its channel goes by its id, so a rack edit in
+/// between moves it along, and a removed channel's are let go.
+#[derive(Clone, Copy)]
+struct Waiting {
+    /// The frame of the renderer's clock it starts at, and the order it was made in, for those
+    /// at the same frame.
+    frame: u64,
+    order: u64,
+    /// The [`Channel::id`] of the channel it plays on.
+    channel: u32,
+    /// What it plays; its length (`event.len`) stays in ticks until it starts, so it is held as
+    /// long as the tempo then has it, as a sounding note is through a tempo change.
+    event: Event,
+    /// The ticks a frame when it was made, for one that starts with the song stopped.
+    tps: f64,
+    played: Option<(usize, u8)>,
+    seed: u32,
+    /// The performance lane its note came from ([`Gate::lane`]).
+    lane: usize,
+}
+
+impl Waiting {
+    fn due(&self) -> (u64, u64) {
+        (self.frame, self.order)
+    }
+}
+
+// Ordered the wrong way round, so that the heap they wait in gives the earliest first.
+impl PartialEq for Waiting {
+    fn eq(&self, other: &Self) -> bool {
+        self.due() == other.due()
+    }
+}
+impl Eq for Waiting {}
+impl PartialOrd for Waiting {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for Waiting {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        other.due().cmp(&self.due())
+    }
+}
+
+/// Whether what `ch` plays of a note waits for its frame ([`Waiting`]): a channel with
+/// portamento, where a note can glide into the one before it (mono) or in from it (a
+/// portamento note, [`loopcraft_project::Note::porta`]).
+fn waits(ch: &Channel) -> bool {
+    ch.plugin.kind != PluginKind::HostedInstrument && ch.settings.porta() > 0.0
+}
+
+/// Fills `out` with, for each channel of `channels`, how many layers down the nearest channel
+/// lies on which what a note of it becomes waits ([`waits`]): 0 for the channel itself, and
+/// [`NEVER`] for one whose notes never wait. Layers are followed as [`channel::expand`] follows
+/// them (into channels that are not muted, as deep as [`channel::MAX_DEPTH`]), each channel once
+/// a pass, so a rack whose layers share channels costs no more than one where they do not.
+/// Nothing is allocated while `out` has room for every channel.
+fn deferring(channels: &[Channel], out: &mut Vec<u8>) {
+    out.clear();
+    out.extend(channels.iter().map(|ch| if waits(ch) { 0 } else { NEVER }));
+    if out.iter().all(|d| *d == NEVER) {
+        return;
+    }
+    // Each pass finds the channels one layer further up from one that waits.
+    for depth in 1..channel::MAX_DEPTH as u8 {
+        let mut found = false;
+        for (index, ch) in channels.iter().enumerate() {
+            if out.get(index).is_none_or(|d| *d < depth) {
+                continue;
+            }
+            let child = |id: &u32| channels.iter().position(|c| c.id == *id && !c.muted);
+            if ch.settings.layer.iter().filter_map(child).any(|c| out.get(c).is_some_and(|d| *d < depth)) {
+                if let Some(d) = out.get_mut(index) {
+                    *d = depth;
+                }
+                found = true;
+            }
+        }
+        if !found {
+            break;
+        }
+    }
+}
+
+/// What [`deferring`] has for a channel whose notes never wait.
+const NEVER: u8 = u8::MAX;
+
+/// The most notes of a stretch that may glide into what waits ([`Later`]): as many as can wait
+/// at once, each becoming at least one thing that waits. Past it (no song a person writes) the
+/// note that starts last makes way for an earlier one and is not played, as a note past the
+/// voice limit is not.
+const MAX_LATER: usize = MAX_WAITING;
+
+/// A note of a stretch on a channel whose notes may wait ([`deferring`]), put off to be played in the order of the
+/// stretch: its block frame, the order it was found in, and where it is written.
+#[derive(Clone, Copy)]
+struct Later {
+    at: usize,
+    order: u32,
+    pattern: u32,
+    id: u32,
+    index: u32,
+    channel: u32,
+    /// The performance lane of its stretch ([`Gate::lane`]).
+    lane: usize,
+}
+
+impl Later {
+    fn due(&self) -> (usize, u32) {
+        (self.at, self.order)
+    }
+}
+
+/// Adds `next` to `later`, which holds at most `room`: when it is full, the one that starts last
+/// makes way for an earlier one. Nothing is allocated.
+fn put_off(later: &mut Vec<Later>, room: usize, next: Later) {
+    if later.len() < room {
+        later.push(next);
+    } else if let Some(last) = later.iter_mut().max_by_key(|l| l.due()).filter(|last| last.due() > next.due()) {
+        *last = next;
+    }
+}
+
+/// Adds `next` to `heap`, which holds at most `room` (and has room made for them). When it is
+/// full, the eighth of it due last makes way for earlier ones and is let go, and so is all that
+/// comes due at or after the first of those (`cut`) until the heap is half empty again: what is
+/// let go is always later than what is kept. Nothing is allocated.
+fn wait_for(heap: &mut std::collections::BinaryHeap<Waiting>, cut: &mut Option<(u64, u64)>, room: usize, next: Waiting) {
+    if heap.len() < room / 2 {
+        *cut = None;
+    }
+    if cut.is_some_and(|cut| next.due() >= cut) {
+        return;
+    }
+    if heap.len() >= room {
+        let mut all = std::mem::take(heap).into_vec();
+        let keep = room - room / 8;
+        if keep < all.len() {
+            all.select_nth_unstable_by_key(keep, Waiting::due);
+            *cut = all.get(keep..).and_then(|gone| gone.iter().map(Waiting::due).min());
+            all.truncate(keep);
+        }
+        *heap = std::collections::BinaryHeap::from(all);
+        if cut.is_some_and(|cut| next.due() >= cut) {
+            return;
+        }
+    }
+    heap.push(next);
+}
+
+/// Puts `handoff` into `queue` (earliest first, after those due by then), which holds at most
+/// `room`: when it is full, the one due last makes way for an earlier one.
+fn queue_handoff(queue: &mut Vec<Handoff>, room: usize, handoff: Handoff) {
+    if queue.len() >= room {
+        if queue.last().is_some_and(|last| last.at > handoff.at) {
+            queue.pop();
+        } else {
+            return;
+        }
+    }
+    let place = queue.partition_point(|h| h.at <= handoff.at);
+    queue.insert(place, handoff);
+}
+
+/// What waits for the frame of the renderer's clock (`at`) at which it takes over a voice
+/// (`voice`, its [`Voice::id`]): a legato note's filter shifts (cutoff, resonance) and its glide
+/// (to a pitch, MIDI key and fine, over frames), or a slide note's glide. Each is made in the order
+/// of the frames, however many fall in a block. `channel`: the [`Channel::id`] of the voice's
+/// channel, whose held voices it goes to if this one is no longer held by then. `note`: the
+/// glide is to a note the channel now plays ([`Struck`]), which starts a voice of its own there
+/// if no voice of the channel is held by then. Each slide has a nonzero ID shared by all voices
+/// it bends. A legato handoff has `slide` set to zero.
+#[derive(Clone, Copy)]
+struct Handoff {
+    voice: u64,
+    channel: u32,
+    slide: u64,
+    at: u64,
+    shift: Option<(f32, f32)>,
+    glide: Option<(f32, f64)>,
+    note: Option<Again>,
+}
+
+/// A legato note as it would start on a voice of its own ([`Renderer::start`]): the note, the
+/// [`Channel::id`] of its channel, its gate in frames, the step it plays, its seed and the
+/// [`Gate::seq`] of its gate, and the frame of the renderer's clock a note of another channel
+/// cuts the voice off at (`u64::MAX` for none), which cuts off one it starts too.
+#[derive(Clone, Copy)]
+struct Again {
+    event: Event,
+    channel: u32,
+    gate: f64,
+    played: Option<(usize, u8)>,
+    seed: u32,
+    cue: u64,
+    cut: u64,
+}
+
+/// Notes on the legato notes waiting to take voice `voice` over before `frame` of the
+/// renderer's clock that it is cut off there, so that a voice one of them plays on in its place
+/// is cut off there too. (A voice that starts at the frame of a note that cuts is not cut off.)
+fn cut_taken(handoffs: &mut [Handoff], voice: u64, frame: u64) {
+    for again in handoffs.iter_mut().filter(|h| h.voice == voice && h.at < frame).filter_map(|h| h.note.as_mut()) {
+        again.cut = again.cut.min(frame);
+    }
+}
+
+/// Mono legato: held voice `v` plays the note of [`Gate::seq`] `cue` from block frame `at`, held
+/// for `gate` frames, with the step it plays; the note it played ends there.
+fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): (f64, Option<(usize, u8)>, u64)) {
+    v.legato(at, gate, played);
+    hand_gate(gates, v, at, cue);
+}
+
+/// At block frame `at`, held voice `v` goes on from the note it played to the note of
+/// [`Gate::seq`] `cue`: the gate of the one ends there, and the voice plays the other's. Until
+/// then a cut of the voice ends the gate it plays ([`cut_gate`]).
+fn hand_gate(gates: &mut [Gate], v: &mut Voice, at: usize, cue: u64) {
+    if v.cue == cue {
+        return;
+    }
+    if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.cut = g.cut.min((at as f64).max(g.on));
+        g.voiced = false;
+    }
+    v.cue = cue;
+    // A cut already waiting for the voice ends the new note there too.
+    voice_gate(gates, v);
+}
+
+/// What a channel last played, for a portamento note ([`loopcraft_project::Note::porta`]) to glide
+/// in from: the channel's [`Channel::id`], the frame of the renderer's clock its last notes
+/// started at, the [`Voice::id`] of the last of them and the pitch it was last heard at (while
+/// the voice sounds, its own is: [`glided_from`]), and the pitch heard of the notes before that
+/// frame as it came (NaN for none). A note is kept in mind as it sounds, at its first frame (a
+/// legato note once its voice has played the frame its glide starts at), so what never sounds is
+/// never glided from; the notes of a chord all glide in from the note before the chord.
+#[derive(Clone, Copy)]
+struct Struck {
+    channel: u32,
+    frame: u64,
+    voice: u64,
+    pitch: f32,
+    before: f32,
+}
+
+/// The pitch (semitones) a portamento note of channel `channel` that starts at `frame` of the
+/// renderer's clock glides in from, in `struck`: NaN for none. `sounding` is the pitch a voice
+/// sounds at now, if it still does.
+fn glided_from(struck: &[Struck], channel: u32, frame: u64, sounding: impl Fn(u64) -> Option<f32>) -> f32 {
+    match struck.iter().find(|s| s.channel == channel) {
+        Some(s) if s.frame < frame => sounding(s.voice).unwrap_or(s.pitch),
+        Some(s) if s.frame == frame => s.before,
+        _ => f32::NAN,
+    }
+}
+
+/// The pitch the voice of an id among `voices` was last heard at, for [`glided_from`].
+fn sounding(voices: &[Voice]) -> impl Fn(u64) -> Option<f32> + '_ {
+    move |id| voices.iter().find(|v| v.id == id).map(Voice::heard_pitch)
+}
+
+/// `v` has ended: what is kept in mind of it is the pitch it was last heard at.
+fn let_go(struck: &mut [Struck], v: &Voice) {
+    if let Some(s) = struck.iter_mut().find(|s| s.voice == v.id) {
+        s.pitch = v.heard_pitch();
+    }
+}
+
+/// Keeps in mind in `struck` that channel `channel` plays from frame `frame` of the renderer's
+/// clock on voice `voice`, at `pitch` (semitones, MIDI key and fine) for now. A note that started
+/// before the last one kept in mind changes nothing. There is room for every channel of the rack,
+/// made when a project is staged; past that the channel that played longest ago makes way.
+/// `sounding` is as for [`glided_from`]. Nothing is allocated.
+fn remember(struck: &mut Vec<Struck>, channel: u32, frame: u64, (voice, pitch): (u64, f32), sounding: impl Fn(u64) -> Option<f32>) {
+    let fresh = Struck { channel, frame, voice, pitch, before: f32::NAN };
+    let at = match struck.iter().position(|s| s.channel == channel) {
+        Some(at) => at,
+        None if struck.len() < struck.capacity() => return struck.push(fresh),
+        None => match struck.iter().enumerate().min_by_key(|(_, s)| s.frame) {
+            Some((at, _)) => at,
+            None => return,
+        },
+    };
+    let Some(s) = struck.get_mut(at) else { return };
+    if s.channel != channel {
+        *s = fresh;
+    } else if frame >= s.frame {
+        if frame > s.frame {
+            (s.frame, s.before) = (frame, sounding(s.voice).unwrap_or(s.pitch));
+        }
+        (s.voice, s.pitch) = (voice, pitch);
+    }
+}
+
+/// The most metronome clicks room is kept for: more than sound together at any tempo and block.
+const MAX_CLICKS: usize = 64;
+/// The points of [`Renderer::scope`].
+const SCOPE: usize = 128;
+pub use loopcraft_project::CLIP_GAIN_DB;
+/// The mark, in the routing scratch, of an insert that already has its place in the render order.
+const ROUTED: usize = usize::MAX;
+
+/// Adds `src` into `dst` at `gain`: as it is, or as it was the length of `hold` ago (see [`pdc`]).
+fn add_scaled(dst: &mut [Vec<f32>; 2], src: &[Vec<f32>; 2], gain: f32, hold: Option<&mut Hold>) {
+    if let Some(hold) = hold {
+        return hold.add(dst, src, gain);
+    }
+    for (d, s) in dst.iter_mut().zip(src) {
+        for (d, s) in d.iter_mut().zip(s) {
+            *d += s * gain;
+        }
+    }
+}
+
+/// Adds insert `from`'s block into insert `to`'s; stale or equal indexes do nothing.
+fn mix_into(bufs: &mut [[Vec<f32>; 2]], from: usize, to: usize, gain: f32, hold: Option<&mut Hold>) {
+    if let Ok([src, dst]) = bufs.get_disjoint_mut([from, to]) {
+        add_scaled(dst, src, gain, hold);
+    }
+}
+
+pub struct Renderer {
+    project: Arc<Project>,
+    /// The bar map of `project`, made when it is staged: what the metronome and the effects that
+    /// keep time with the song go by in song mode.
+    bars: Bars,
+    bank: Arc<SampleBank>,
+    stretched: Arc<Stretched>,
+    impulses: Arc<Impulses>,
+    sample_rate: f32,
+    pub playing: bool,
+    pub looping: bool,
+    pub mode: PlayMode,
+    /// Playhead in ticks.
+    pos: f64,
+    /// Ticks per frame of the last block played (0 before the first).
+    tps: f64,
+    /// The playhead jumped: audio clips under it must start mid-way.
+    seeked: bool,
+    /// The song-mode loop region (start, end) in ticks.
+    loop_range: Option<(f64, f64)>,
+    /// Whether song playback does what its markers say (a render of a stretch of the song does
+    /// not). A playback that loops is the transport's; one that does not plays the song through
+    /// once, as an export does: it passes over pause and record markers, and each jump marker
+    /// jumps once.
+    pub markers: bool,
+    /// The jump markers that have jumped in a playback that does not loop, a bit each by place.
+    /// shortcut: a jump marker past the 128th does not jump there; a wider set if songs need it.
+    jumped: u128,
+    /// A jump waiting for its line ([`Project::jumps`]): where it is made, and where it goes.
+    jump: Option<(f64, f64)>,
+    /// A record marker was passed since the interface last asked ([`Renderer::take_record`]).
+    record: bool,
+    voices: Vec<Voice>,
+    /// The [`Voice::id`] the next voice gets.
+    next_voice: u64,
+    /// The legato notes' filters waiting for their frames, earliest first, with room for
+    /// [`MAX_HANDOFFS`] made before the first block; and the frames rendered so far, their clock.
+    handoffs: Vec<Handoff>,
+    /// Scratch with the same room: the places in `handoffs` of the block's, by voice and then
+    /// frame, so each voice finds its own at once.
+    by_voice: Vec<usize>,
+    elapsed: u64,
+    /// What notes became that waits for its frame, earliest first, with room for [`MAX_WAITING`]
+    /// made before the first block, and the order the next one is made in; and the frames of the
+    /// block being rendered (0 between blocks).
+    waiting: std::collections::BinaryHeap<Waiting>,
+    made: u64,
+    /// Since it was last full, what comes due at or after this is let go ([`wait_for`]).
+    cut: Option<(u64, u64)>,
+    horizon: usize,
+    /// Scratch: the notes of the stretch being played that are put off to be played in order.
+    later: Vec<Later>,
+    /// What finished voices held on the heap, for the notes to come.
+    spare: Spare,
+    /// Note scratch: what the note being started becomes on its channel, and the keys of its chord.
+    events: Vec<Event>,
+    chord: Vec<Tone>,
+    fx: Vec<FxChain>,
+    /// The delays that keep the mixer's paths together where an effect looks ahead ([`pdc`]).
+    pdc: Pdc,
+    /// Selected mixer stem (zero is the master), or None for ordinary playback.
+    output_insert: Option<usize>,
+    /// The project as automation and its Peak Controllers have it; `None` for a project without either.
+    live: Option<Live>,
+    /// What automation sends installed plugins in the block being rendered ([`Live::sent`]).
+    sent: hosted::Sent,
+    /// The scratch of a block: a buffer and a sidechain bus per insert, the routing order (in
+    /// `waiting`, [`ROUTED`] marks an insert that is in the order) and what the playhead passes.
+    mix: Scratch,
+    /// Post-fader block peak per mixer insert (left, right).
+    pub peaks: Vec<[f32; 2]>,
+    /// The highest of those since the interface last read them ([`Renderer::snapshot`]): a hit that
+    /// falls between two frames still reaches the meters and their peak hold.
+    held: Vec<[f32; 2]>,
+    /// The last block of the master output, mono, thinned to about [`SCOPE`] points (for a scope).
+    pub scope: Vec<f32>,
+    /// Click on every beat while playing (higher on the bar).
+    pub metronome: bool,
+    /// Sounding clicks: frames until it starts, seconds elapsed, pitch.
+    clicks: Vec<(usize, f32, f32)>,
+    /// The lead-in [`Renderer::play`] starts with.
+    pub lead_in: LeadIn,
+    /// The lead-in in progress: the ticks of the count bar still to come, infinite while waiting
+    /// for [`Renderer::go`].
+    lead: Option<f64>,
+    /// A file being auditioned from the browser, and how far into it we are (in its frames).
+    preview: Option<(Arc<AudioBuffer>, f64)>,
+    /// How busy the audio thread is, as the host reports it (see [`Renderer::took`]).
+    pub load: Load,
+    /// The live audio input on its way to a mixer track ([`monitor`]).
+    monitor: monitor::Monitor,
+    /// The playlist as it is performed ([`perform`]).
+    perform: perform::Perform,
+    /// The lane (from 1) whose clip the notes being started come from; 0 for the song's.
+    lane: usize,
+    /// The lane (from 1) of the stretch of a pattern whose notes are being started, for what
+    /// the Envelope Controllers hear of them ([`Gate::lane`]); 0 for the song's.
+    note_lane: usize,
+    /// The master pitch as a speed where the last block ended: a change glides there from it
+    /// over the next block, so held notes bend without a step.
+    pitch: f32,
+    /// The loaded copies of the project's installed plugins ([`hosted`]).
+    hosts: Arc<Hosts>,
+    /// The notes of hosted instruments, from when they are started to when they end.
+    pending: Vec<Pending>,
+    /// Block scratch of the hosted instruments: one channel's notes and its sound.
+    notes: Vec<Note>,
+    hosted_out: [Vec<f32>; 2],
+    /// Each channel's pitch wheel as a speed, where the last block ended and where it is going
+    /// (see [`Renderer::bend`]); a channel past the end is not bent.
+    bends: Vec<[f32; 2]>,
+    /// Touches played live, for the hosted instruments of their channels at the next block.
+    touches: Vec<(usize, Note)>,
+    /// The notes started and not yet over, for the Envelope Controllers ([`Renderer::envelopes`]).
+    gates: Vec<Gate>,
+    /// How many gates have been started, the last one's [`Gate::seq`].
+    gate_seq: u64,
+    /// How many slides have been queued, the last one's [`Handoff::slide`].
+    slide_seq: u64,
+    /// The project has an Envelope Controller (as staged: [`realtime::Basis::stage`]). Without
+    /// one, no gates are kept and [`Renderer::envelopes`] does nothing.
+    enveloping: bool,
+    /// The frames rendered so far: the clock a gate's start ([`Gate::on`], from the block's start)
+    /// is read on when an Envelope Controller asks whether it heard that note start ([`Envelope::listen`]).
+    clock: f64,
+    /// What each channel last played, for portamento notes to glide in from ([`Struck`]).
+    struck: Vec<Struck>,
+    /// Where the time of a tick of the song is read off (as staged with the project: [`TempoMap`]).
+    tempos: Arc<TempoMap>,
+    /// The song's clock as the hosted plugins are told it: the seconds from the start of the song
+    /// to the playhead at `clock_at` in `clock_mode`. Read off [`TempoMap`] where the playhead lands
+    /// (a seek, a wrap, a jump), and while the song stands; moved on by the frames played from there.
+    /// The same clock in frames at the render's rate (`clock_frames`), rounded where it is read off
+    /// the map and moved on by whole frames, so a plugin counting samples sees each one played.
+    secs: f64,
+    clock_frames: i64,
+    clock_at: f64,
+    clock_mode: PlayMode,
+    /// The block's tempo, for the transports [`Renderer::advance`] notes.
+    block_tempo: f32,
+    /// The tempo a song that ran to its end (it does not loop) last played at: hosted plugins are
+    /// told it through the tail, not the tempo past the end (its last tempo clip has run out
+    /// there), until the song is played or moved again.
+    ended_tempo: Option<f32>,
+    /// Block scratch of the hosted plugins: where the song is at the start of each part of the
+    /// block ([`hosted::parts`]), by the frame the part starts at, as the plugins are told it, noted
+    /// as the playhead passes it. A part is [`hosted::MAX_BLOCK`] frames, but for one cut short where
+    /// the song stops playing in it ([`Renderer::parts`]).
+    transports: Vec<(usize, hosted::Transport)>,
+}
+
+/// A note as an Envelope Controller hears it: the id of the channel that plays it (which stays
+/// its own as the rack is edited), the key a player holds for it (as [`Voice::played`] has it: a
+/// transposed or layered note, or an arpeggio's, is let go by the key that was pressed), the
+/// performance lane whose clip it comes from (from 1; 0 for the song's), which ends it where the
+/// lane is cut ([`perform`]), whether a hosted instrument plays it, the order it was started in
+/// (`seq`, which its voice knows it by: [`Voice::cue`]), whether a built-in voice still plays it
+/// (`voiced`; [`Renderer::keep_gate`]), and the frames it starts and ends at from the start of the
+/// next block: where the note ends as written (`off`, infinite while a player holds it, which a
+/// tempo change moves as it moves the note's length), and where its voice is cut off before that
+/// (`cut`: a mono or cut group's note, a glide on to the next note, which keep their frame), so
+/// that it ends at the earlier of the two ([`Gate::end`]).
+#[derive(Clone, Copy)]
+struct Gate {
+    id: u32,
+    played: Option<(usize, u8)>,
+    lane: usize,
+    hosted: bool,
+    seq: u64,
+    voiced: bool,
+    on: f64,
+    off: f64,
+    cut: f64,
+}
+
+impl Gate {
+    /// The frame it ends at.
+    fn end(&self) -> f64 {
+        self.off.min(self.cut)
+    }
+}
+
+/// Most touches kept for the next block; more are dropped.
+const MAX_TOUCHES: usize = 256;
+
+/// Most notes of built-in instruments kept for the Envelope Controllers ([`Renderer::keep_gate`]):
+/// one a voice, and as many again that no voice plays any more but end in the block to come.
+const MAX_BUILT_IN_GATES: usize = 2 * MAX_VOICES;
+
+/// A note of a hosted instrument: where it starts and how long it is held, in frames from the
+/// start of the next block (it started before that while `started`; a held note's gate is infinite),
+/// the key a player holds for it, which lets it go ([`Renderer::note_off`]), and the performance
+/// lane it comes from (as its [`Gate`] has it), which ends it where the lane is cut. It ends where
+/// its gate does.
+#[derive(Clone, Copy)]
+struct Pending {
+    channel: usize,
+    key: u8,
+    played: Option<(usize, u8)>,
+    lane: usize,
+    vel: f32,
+    on: f64,
+    gate: f64,
+    started: bool,
+    ended: bool,
+}
+
+/// How hard the audio thread works: the time a block took to render over the time it plays for
+/// (above 1 the output drops out). The engine has no clock, so the host measures. And the two
+/// things that make an output glitch with load to spare, counted since the renderer was made.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Load {
+    /// Smoothed over the last blocks.
+    pub average: f32,
+    /// The worst recent block; it falls back slowly.
+    pub peak: f32,
+    /// Frames in the last block.
+    pub block: usize,
+    /// Blocks the callback could not render because something else held the renderer: each was
+    /// a short fade to silence instead ([`Callback`]).
+    pub contended: u32,
+    /// Allocations on the render path: scratch that had to grow, an effect chain that was not
+    /// staged, a note with no finished voice's memory to reuse. A warm renderer makes none.
+    pub allocations: u32,
+    /// Blocks that took longer to render than they play for: each was heard as a gap.
+    pub overruns: u32,
+}
+
+impl Load {
+    /// The dropouts heard since the renderer was made: blocks not rendered, and blocks rendered late.
+    pub fn dropouts(&self) -> u32 {
+        self.contended.saturating_add(self.overruns)
+    }
+}
+
+impl Renderer {
+    pub fn new(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: f32) -> Self {
+        // Build the wavetables here, on the caller's thread, rather than on the first note in the audio callback.
+        let _ = wavetable::level(0, 0.0);
+        let stretched = Arc::new(Stretched::build(&project, &bank, &Stretched::default()));
+        let sample_rate = sane_rate(sample_rate);
+        // And the impulse responses of the convolution reverbs.
+        let impulses = Arc::new(Impulses::build(&project, &bank, sample_rate, &Impulses::default()));
+        let mut renderer = Renderer {
+            project: project.clone(),
+            bars: Bars::default(),
+            bank,
+            stretched,
+            impulses,
+            sample_rate,
+            playing: false,
+            looping: true,
+            mode: PlayMode::Pattern(0),
+            pos: 0.0,
+            tps: 0.0,
+            seeked: true,
+            loop_range: None,
+            markers: true,
+            jumped: 0,
+            jump: None,
+            record: false,
+            voices: Vec::with_capacity(MAX_VOICES),
+            next_voice: 1,
+            handoffs: Vec::with_capacity(MAX_HANDOFFS),
+            by_voice: Vec::with_capacity(MAX_HANDOFFS),
+            elapsed: 0,
+            waiting: std::collections::BinaryHeap::with_capacity(MAX_WAITING),
+            made: 0,
+            cut: None,
+            later: Vec::with_capacity(MAX_LATER),
+            horizon: 0,
+            spare: Spare::new(MAX_VOICES),
+            events: Vec::with_capacity(MAX_EVENTS),
+            chord: Vec::with_capacity(MAX_CHORD),
+            fx: Vec::new(),
+            pdc: Pdc::default(),
+            output_insert: None,
+            live: None,
+            sent: hosted::Sent::default(),
+            mix: Scratch::default(),
+            peaks: Vec::new(),
+            held: Vec::new(),
+            scope: Vec::with_capacity(SCOPE),
+            metronome: false,
+            clicks: Vec::with_capacity(MAX_CLICKS),
+            lead_in: LeadIn::None,
+            lead: None,
+            preview: None,
+            load: Load::default(),
+            monitor: monitor::Monitor::default(),
+            perform: perform::Perform::default(),
+            lane: 0,
+            note_lane: 0,
+            pitch: project.master_ratio(),
+            hosts: Arc::new(Hosts::build(&project, sample_rate, &Hosts::default())),
+            pending: Vec::with_capacity(MAX_VOICES),
+            notes: Vec::with_capacity(MAX_VOICES),
+            hosted_out: [Vec::new(), Vec::new()],
+            bends: Vec::new(),
+            touches: Vec::with_capacity(MAX_TOUCHES),
+            // As many as are kept of built-in instruments' notes ([`Renderer::keep_gate`]), and as
+            // many as there are hosted instruments' queued notes.
+            gates: Vec::with_capacity(MAX_BUILT_IN_GATES + MAX_VOICES),
+            gate_seq: 0,
+            slide_seq: 0,
+            enveloping: false,
+            clock: 0.0,
+            // Room for the rack is made as the project is staged.
+            struck: Vec::new(),
+            // The map of the project it is made with, which staging it then keeps.
+            tempos: Arc::new(TempoMap::of(&project)),
+            secs: 0.0,
+            clock_frames: 0,
+            // Read off the map at the first block.
+            clock_at: f64::NAN,
+            clock_mode: PlayMode::Pattern(0),
+            block_tempo: 130.0,
+            ended_tempo: None,
+            // One for each part of a block the callback renders ([`hosted::MAX_BLOCK`] at most, and
+            // one more where the song stops in it), and of an offline render's.
+            transports: Vec::with_capacity(4),
+        };
+        // As for any project it is given later: its effect chains and scratch are made here.
+        let staged = renderer.basis().stage(project);
+        drop(renderer.install(staged));
+        renderer
+    }
+
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
+
+    /// The ring a host's input callback pushes the live input into for monitoring ([`monitor`]).
+    pub fn monitor_ring(&self) -> Arc<MonitorRing> {
+        self.monitor.ring.clone()
+    }
+
+    /// Input monitoring: what the ring is handed is mixed into mixer track `track` (the master
+    /// for one that is not there), ahead of its effects; `None` plays none of it.
+    pub fn set_monitor(&mut self, track: Option<usize>) {
+        self.monitor.set(track);
+    }
+
+    /// The frames by which the output is late: the delay of the effects that look ahead on the
+    /// longest way to the selected output, which every other way is held back to ([`pdc`]). An offline
+    /// render cuts that much from its start.
+    pub fn latency(&self) -> usize {
+        self.pdc.output.get(self.output_insert.unwrap_or(0)).copied().unwrap_or(0)
+    }
+
+    /// Follows the output device's rate. Sounding notes are dropped: their pitch is rate-bound. So
+    /// are the effect chains and the impulse responses, which are made again right here. A host
+    /// that shares the renderer with a running callback stages the change instead
+    /// ([`Renderer::basis`], [`Basis::retune`], [`Renderer::install`]) and holds it only to swap.
+    pub fn set_sample_rate(&mut self, sample_rate: f32) {
+        let staged = self.basis().retune(sample_rate);
+        drop(self.install(staged));
+    }
+
+    /// Plays `project` from the next block on, with whatever it takes made right here: a caller
+    /// that shares the renderer with a running callback stages it instead ([`Renderer::basis`],
+    /// [`Basis::stage`], [`Renderer::install`]).
+    ///
+    /// Neither way, nor [`Renderer::set_bank`], stretches anything or makes an impulse response:
+    /// when the project then asks for other stretched copies than [`Renderer::stretched`] holds, or
+    /// other responses than [`Renderer::impulses`], the caller makes them ([`Stretched::build`],
+    /// [`Impulses::build`]) without holding the renderer and hands them to
+    /// [`Renderer::set_stretched`] and [`Renderer::set_impulses`].
+    pub fn set_project(&mut self, project: Arc<Project>) {
+        let staged = self.basis().stage(project);
+        drop(self.install(staged));
+    }
+
+    /// Swaps in the sample bank and returns the old one, for the caller to drop after it has let
+    /// go of the renderer.
+    pub fn set_bank(&mut self, bank: Arc<SampleBank>) -> Arc<SampleBank> {
+        std::mem::replace(&mut self.bank, bank)
+    }
+
+    pub fn stretched(&self) -> Arc<Stretched> {
+        self.stretched.clone()
+    }
+
+    /// Swaps in the stretched copies and returns the old ones, for the caller to drop after it
+    /// has let go of the renderer.
+    pub fn set_stretched(&mut self, stretched: Arc<Stretched>) -> Arc<Stretched> {
+        std::mem::replace(&mut self.stretched, stretched)
+    }
+
+    pub fn impulses(&self) -> Arc<Impulses> {
+        self.impulses.clone()
+    }
+
+    /// The project it plays, as it was last installed.
+    pub fn project(&self) -> Arc<Project> {
+        self.project.clone()
+    }
+
+    /// The files it plays from.
+    pub fn bank(&self) -> Arc<SampleBank> {
+        self.bank.clone()
+    }
+
+    /// The loaded copies of the project's installed plugins it plays.
+    pub fn hosts(&self) -> Arc<Hosts> {
+        self.hosts.clone()
+    }
+
+    /// Swaps in the loaded plugins and returns those it played before, for the caller to drop
+    /// after it has let go of the renderer. The mixer's delays stay as planned: copies that may be
+    /// late by other amounts are taken over with a staging instead ([`Basis::stage_hosted`]).
+    pub fn set_hosts(&mut self, hosts: Arc<Hosts>) -> Arc<Hosts> {
+        let old = std::mem::replace(&mut self.hosts, hosts);
+        self.rehost(&old);
+        old
+    }
+
+    /// The notes hosted instruments were playing go on on the copies that took their place
+    /// (loaded again: at another rate, say): each starts again on its new copy as the next block
+    /// starts, for what was left of it. (At a new rate, the next block that plays makes that as
+    /// many ticks as it was, as it does for a tempo change: [`Renderer::advance`].)
+    fn rehost(&mut self, old: &Hosts) {
+        let (channels, hosts) = (&self.project.channels, &self.hosts);
+        let replaced = |channel: usize| {
+            let uid = channels.get(channel).and_then(|ch| ch.plugin.hosted.as_deref()).map(|h| h.uid);
+            uid.is_some_and(|uid| match (old.get(uid), hosts.get(uid)) {
+                (Some(was), Some(now)) => !Arc::ptr_eq(was, now),
+                (was, now) => was.is_none() && now.is_some(),
+            })
+        };
+        for p in self.pending.iter_mut().filter(|p| p.started && !p.ended && replaced(p.channel)) {
+            // From the next block's start to where it ends (never, for a key held down).
+            let left = (p.on + p.gate).max(0.0);
+            (p.on, p.gate, p.started) = (0.0, left, false);
+        }
+    }
+
+    /// Swaps in the impulse responses, unless they were made for another sample rate, and returns
+    /// those no longer used, for the caller to drop after it has let go of the renderer.
+    pub fn set_impulses(&mut self, impulses: Arc<Impulses>) -> Arc<Impulses> {
+        if impulses.rate() == self.sample_rate { std::mem::replace(&mut self.impulses, impulses) } else { impulses }
+    }
+
+    /// What the spectrum analyser in `slot` of mixer track `insert` measured up to the last block:
+    /// the level of each bin from 0 Hz to half the sample rate, where a full-scale sine reads 1.
+    /// A loudness meter or a tuner there gives its readings the same way (`loopcraft_project::loudness`, `tuner`).
+    pub fn spectrum(&self, insert: usize, slot: usize) -> Option<&[f32]> {
+        self.fx.get(insert)?.spectrum(slot)
+    }
+
+    /// The region song-mode playback loops over while `looping`; `None` (or an empty range) loops
+    /// the whole song.
+    pub fn set_loop(&mut self, range: Option<(Tick, Tick)>) {
+        self.loop_range = range.filter(|(start, end)| end > start).map(|(start, end)| (f64::from(start), f64::from(end)));
+    }
+
+    pub fn pos_ticks(&self) -> f64 {
+        self.pos
+    }
+
+    pub fn seek(&mut self, tick: f64) {
+        self.pos = tick.max(0.0);
+        self.seeked = true;
+        self.jump = None;
+        self.ended_tempo = None;
+        // The song clock is read off the tempo map again, even when the playhead lands where it was.
+        self.clock_at = f64::NAN;
+        self.release_all();
+        // Played from here, a portamento note glides in from nothing that was played elsewhere.
+        self.struck.clear();
+    }
+
+    /// Moves the song position as a jump asked for while the song plays: at the next line of
+    /// [`Project::jumps`] (the notes that sound play on), or at once when it has none or the
+    /// song is not playing.
+    pub fn jump(&mut self, tick: f64) {
+        let line = self.project.jumps.next(&self.bars, self.pos);
+        if self.playing && self.mode == PlayMode::Song && !self.performing() && line > self.pos {
+            self.jump = Some((line, tick.max(0.0)));
+        } else {
+            self.seek(tick);
+        }
+    }
+
+    /// Whether a record marker was passed since the last call: recording is to start.
+    pub fn take_record(&mut self) -> bool {
+        std::mem::take(&mut self.record)
+    }
+
+    pub fn play(&mut self) {
+        self.playing = true;
+        self.seeked = true;
+        self.jumped = 0;
+        self.ended_tempo = None;
+        self.lead = match self.lead_in {
+            LeadIn::None => None,
+            LeadIn::Count => Some(f64::from(self.metre(self.pos).len)),
+            LeadIn::Input => Some(f64::INFINITY),
+        };
+    }
+
+    /// The lead-in the song is in: playing, but not moving yet.
+    pub fn leading(&self) -> LeadIn {
+        match self.lead.filter(|_| self.playing) {
+            None => LeadIn::None,
+            Some(left) if left.is_infinite() => LeadIn::Input,
+            Some(_) => LeadIn::Count,
+        }
+    }
+
+    /// The input a waiting song waits for has come: it moves from the next block on.
+    pub fn go(&mut self) {
+        if self.leading() == LeadIn::Input {
+            self.lead = None;
+        }
+    }
+
+    /// Stops and rewinds: to the start, or while performing, to where the performance began
+    /// (every lane stops).
+    pub fn stop(&mut self) {
+        self.playing = false;
+        let home = if self.perform.on {
+            self.stop_lanes(self.pos);
+            self.perform.home
+        } else {
+            0.0
+        };
+        self.seek(home);
+    }
+
+    pub fn pause(&mut self) {
+        self.playing = false;
+        self.release_all();
+    }
+
+    /// Ends the voices `keep` turns down; what they held on the heap stays for the notes to come.
+    fn retain_voices(&mut self, mut keep: impl FnMut(&Voice) -> bool) {
+        let (spare, gates, struck) = (&mut self.spare, &mut self.gates, &mut self.struck);
+        self.voices.retain_mut(|v| {
+            let kept = keep(v);
+            if !kept {
+                let_go(struck, v);
+                v.reclaim(spare);
+                unvoice(gates, v);
+            }
+            kept
+        });
+    }
+
+    fn release_all(&mut self) {
+        // What an arpeggio or an echo had still to play is never heard.
+        self.retain_voices(|v| v.delay == 0);
+        self.handoffs.clear();
+        self.waiting.clear();
+        for v in &mut self.voices {
+            v.release(true);
+        }
+        self.pending.retain_mut(|p| {
+            p.gate = (-p.on).max(0.0);
+            p.started
+        });
+        self.gates.clear();
+    }
+
+    /// Auditions `audio` from its start, straight to the output; `None` stops it. Returns the
+    /// audio auditioned before, for the caller to drop after it has let go of the renderer.
+    /// Like the metronome it starts as late as the mix is ([`Renderer::latency`]), so that what
+    /// is auditioned along with the song is heard along with it.
+    pub fn preview(&mut self, audio: Option<Arc<AudioBuffer>>) -> Option<Arc<AudioBuffer>> {
+        let late = self.latency() as f64 / f64::from(self.sample_rate);
+        let waiting = |a: Arc<AudioBuffer>| (0.0 - late * f64::from(a.sample_rate), a);
+        std::mem::replace(&mut self.preview, audio.map(waiting).map(|(at, a)| (a, at))).map(|(old, _)| old)
+    }
+
+    /// How far into the auditioned audio playback is, in its frames; `None` when nothing is auditioned.
+    pub fn preview_pos(&self) -> Option<f64> {
+        self.preview.as_ref().filter(|preview| unplayed(preview)).map(|(_, at)| at.max(0.0))
+    }
+
+    /// Starts a held note (keyboard, piano-roll preview); ends with [`Renderer::note_off`].
+    pub fn note_on(&mut self, channel: usize, key: u8, vel: f32) {
+        let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
+        self.chord.clear();
+        let note = Played {
+            key,
+            vel,
+            pan: 0.0,
+            fine: 0.0,
+            cutoff: 0.0,
+            resonance: 0.0,
+            release: 0.0,
+            len: f64::INFINITY,
+            seed: u32::from(key),
+            porta: false,
+        };
+        self.play_note(&project.channels, channel, &note, 0, tps, Some((channel, key)));
+    }
+
+    pub fn note_off(&mut self, channel: usize, key: u8) {
+        let played = Some((channel, key));
+        // Its notes still to start (an arpeggio's, an echo's) never do; those that sound, held or
+        // an arpeggio's step that had longer to go, end here: on a hosted instrument as on the
+        // built-in ones, and for the Envelope Controllers alike. A hosted instrument is let go of
+        // only the notes it was handed: one it has not been (its time came while it was busy) is
+        // never handed to it.
+        self.pending.retain_mut(|p| {
+            if p.played != played {
+                return true;
+            }
+            p.gate = p.gate.min((-p.on).max(0.0));
+            p.started
+        });
+        self.gates.retain_mut(|g| {
+            if g.played != played {
+                return true;
+            }
+            g.off = g.off.min(0.0);
+            g.on < 0.0 && g.on < g.end()
+        });
+        // What its arpeggio and echoes had still to play goes with it.
+        self.retain_voices(|v| v.played != played || v.delay == 0);
+        self.waiting.retain(|w| w.played != played);
+        // Cancel its pending legato notes before they can start a replacement voice.
+        self.handoffs.retain(|h| h.note.is_none_or(|again| again.played != played));
+        for v in self.voices.iter_mut().filter(|v| v.played == played && v.gate.is_infinite()) {
+            v.release(false);
+        }
+    }
+
+    /// The pitch wheel of `channel` moved to `amount` (-1 to 1): its notes bend that far of its
+    /// bend range, gliding there over the next block, and a hosted instrument is handed the wheel.
+    pub fn bend(&mut self, channel: usize, amount: f32) {
+        let amount = if amount.is_finite() { amount.clamp(-1.0, 1.0) } else { 0.0 };
+        let Some(range) = self.project.channels.get(channel).map(|ch| f32::from(ch.settings.bend_range())) else { return };
+        if self.bends.len() <= channel {
+            self.bends.resize(channel + 1, [1.0; 2]);
+        }
+        if let Some(bend) = self.bends.get_mut(channel) {
+            bend[1] = (amount * range / 12.0).exp2();
+        }
+        self.touch(channel, Note { at: 0, key: 0, vel: amount, touch: Touch::Bend });
+    }
+
+    /// How hard `key` of `channel` is pressed (0–1), or every key of it for `None`: for a hosted
+    /// instrument; the built-in ones do not answer to it.
+    pub fn press(&mut self, channel: usize, key: Option<u8>, pressure: f32) {
+        let vel = if pressure.is_finite() { pressure.clamp(0.0, 1.0) } else { 0.0 };
+        let (key, touch) = key.map_or((0, Touch::ChannelPressure), |key| (key.min(127), Touch::Pressure));
+        self.touch(channel, Note { at: 0, key, vel, touch });
+    }
+
+    fn touch(&mut self, channel: usize, note: Note) {
+        if self.touches.len() < MAX_TOUCHES {
+            self.touches.push((channel, note));
+        }
+    }
+
+    pub fn voice_count(&self) -> usize {
+        self.voices.len()
+    }
+
+    /// How many effects smart disable has asleep as of the last block.
+    pub fn effects_asleep(&self) -> usize {
+        self.fx.iter().zip(&self.project.mixer).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
+    }
+
+    /// The host's report on the block it just rendered: `secs` on its clock for `frames` of audio.
+    pub fn took(&mut self, secs: f64, frames: usize) {
+        let ratio = (secs * f64::from(self.sample_rate) / frames.max(1) as f64) as f32;
+        let ratio = if ratio.is_finite() { ratio.clamp(0.0, 100.0) } else { 0.0 };
+        let (average, peak) = (self.load.average + (ratio - self.load.average) * 0.1, ratio.max(self.load.peak * 0.999));
+        let overruns = self.load.overruns.saturating_add(u32::from(ratio > 1.0));
+        self.load = Load { average, peak, block: frames, overruns, ..self.load };
+    }
+
+    /// The tempo the next block plays at: the stored one unless a tempo clip lies under the playhead.
+    fn block_tempo(&self) -> f32 {
+        if self.mode == PlayMode::Song { tempo_at(&self.project, self.pos) } else { sane_tempo(self.project.tempo) }
+    }
+
+    fn ticks_per_sample(&self, tempo: f32) -> f64 {
+        f64::from(tempo) * f64::from(PPQ) / (60.0 * f64::from(self.sample_rate))
+    }
+
+    /// Where playback wraps or ends; `None` plays on (an empty song).
+    fn end_tick(&self) -> Option<f64> {
+        match self.mode {
+            PlayMode::Pattern(i) => Some(f64::from(self.project.pattern_len(i))),
+            PlayMode::Song => Some(f64::from(self.project.song_len())).filter(|&l| l > 0.0),
+        }
+    }
+
+    /// Where the playhead goes when it wraps, and where it wraps or ends: the loop region when one
+    /// is set and playback loops in song mode, else the whole pattern or song. A performance
+    /// plays on: what is launched goes round by itself.
+    fn wrap(&self) -> (f64, Option<f64>) {
+        if self.performing() {
+            return (0.0, None);
+        }
+        match self.loop_region() {
+            Some((start, end)) => (start, Some(end)),
+            None => (0.0, self.end_tick()),
+        }
+    }
+
+    /// The loop region playback goes round at [`Renderer::wrap`], in ticks: set, looping, in song
+    /// mode and not performing. None where playback goes on to the end of the pattern or song.
+    fn loop_region(&self) -> Option<(f64, f64)> {
+        self.loop_range.filter(|_| self.looping && self.mode == PlayMode::Song && !self.performing())
+    }
+
+    /// What cuts song playback short next: a jump waiting for its line, or the first marker after
+    /// the playhead and up to `end` that acts on this playback. Where it is, and the marker's
+    /// place (`None` for the jump). Markers on the tick playback starts or lands on do not act.
+    fn next_stop(&self, end: Option<f64>) -> Option<(f64, Option<usize>)> {
+        if self.mode != PlayMode::Song || self.performing() {
+            return None;
+        }
+        let acts = |i: usize, kind: MarkerKind| match kind {
+            MarkerKind::Jump => self.looping || (bit(i) != 0 && self.jumped & bit(i) == 0),
+            MarkerKind::Pause | MarkerKind::Record => self.looping,
+            MarkerKind::Stop | MarkerKind::Skip => true,
+            MarkerKind::Plain | MarkerKind::Loop | MarkerKind::End | MarkerKind::Signature => false,
+        };
+        let markers = &self.project.markers;
+        let first = markers.partition_point(|m| f64::from(m.tick) <= self.pos);
+        let marker = markers
+            .iter()
+            .enumerate()
+            .skip(first)
+            .filter(|_| self.markers)
+            .map(|(i, m)| (f64::from(m.tick), i, m.kind))
+            .take_while(|(at, ..)| end.is_none_or(|end| *at <= end))
+            .find(|(_, i, kind)| acts(*i, *kind))
+            .map(|(at, i, _)| (at, Some(i)));
+        let waiting = self.jump.map(|(at, _)| (at.max(self.pos), None));
+        match (marker, waiting) {
+            (Some(marker), Some(waiting)) => Some(if waiting.0 <= marker.0 { waiting } else { marker }),
+            (marker, waiting) => marker.or(waiting),
+        }
+    }
+
+    /// Does what the marker at place `marker` says (`None`: makes the jump that waited for its
+    /// line), the playhead having reached `at`.
+    fn act(&mut self, at: f64, marker: Option<usize>) {
+        let Some((i, kind, to)) = marker.and_then(|i| self.project.markers.get(i).map(|m| (i, m.kind, f64::from(m.to)))) else {
+            if let Some((_, to)) = self.jump.take() {
+                self.land(to);
+            }
+            return;
+        };
+        match kind {
+            MarkerKind::Jump => {
+                self.jumped |= bit(i);
+                let line = self.project.jumps.next(&self.bars, at);
+                if line > at { self.jump = Some((line, to)) } else { self.land(to) }
+            }
+            MarkerKind::Skip => {
+                let next = self.project.markers.iter().map(|m| f64::from(m.tick)).filter(|tick| *tick > at).reduce(f64::min);
+                if let Some(to) = next.or_else(|| self.end_tick()) {
+                    self.land(to);
+                }
+            }
+            MarkerKind::Pause => {
+                self.pause();
+                // Played up to the marker's frame, the playhead is put back on its tick: no move,
+                // so the song clock keeps the time played.
+                self.pos = at;
+                self.clock_at = at;
+            }
+            MarkerKind::Stop => self.stop(),
+            MarkerKind::Record => self.record = true,
+            MarkerKind::Plain | MarkerKind::Loop | MarkerKind::End | MarkerKind::Signature => {}
+        }
+    }
+
+    /// Playback goes on at `to`, the notes that sound playing on, as when it wraps.
+    fn land(&mut self, to: f64) {
+        self.pos = to.max(0.0);
+        self.seeked = true;
+    }
+
+    /// Starts a voice on one of `channels` (the project's, with any automation applied) and hands
+    /// it back; `None` when the channel has nothing to play it with. `copy` is the stretched
+    /// audio of an audio clip with a stretch of its own, played in place of the channel's.
+    fn spawn(
+        &mut self,
+        channels: &[Channel],
+        channel: usize,
+        key: u8,
+        vel: f32,
+        pan: f32,
+        delay: usize,
+        gate: f64,
+        skip_secs: f64,
+        copy: Option<&Arc<AudioBuffer>>,
+    ) -> Option<&mut Voice> {
+        if self.voices.len() >= MAX_VOICES {
+            // Steal the oldest voice rather than drop the new note; the Envelope Controllers no
+            // longer hear its note from here, and never hear one it had still to start.
+            let mut stolen = self.voices.remove(0);
+            let_go(&mut self.struck, &stolen);
+            stolen.reclaim(&mut self.spare);
+            self.gates.retain_mut(|g| {
+                if g.hosted || stolen.cue == 0 || g.seq != stolen.cue {
+                    return true;
+                }
+                g.off = g.off.min(0.0);
+                g.voiced = false;
+                g.on < 0.0 && g.on < g.end()
+            });
+        }
+        // Stretched copies go by what the project stores, never by automation.
+        let stretched = copy.or_else(|| self.stretched.get(&self.project.channels.get(channel)?.plugin, &self.bank, sane_tempo(self.project.tempo)));
+        let (ch, sr) = (channels.get(channel)?, self.sample_rate);
+        let started = Voice::start(channel, ch, &self.bank, stretched, sr, key, vel, pan, delay, gate, skip_secs, &mut self.spare);
+        // Whatever the voice was, the word that it plays a clip was for it alone.
+        self.spare.clip = false;
+        let mut v = started?;
+        // A closed hat cuts off the open hats of its kit that ring as it starts, in whichever
+        // order the two were started.
+        let other = v.hat().map(|open| !open);
+        let hats = self.voices.iter_mut().filter(|o| o.channel == channel && other.is_some() && o.hat() == other);
+        let gates = &mut self.gates;
+        match v.hat() {
+            Some(false) => hats.filter(|open| open.delay <= delay).for_each(|open| {
+                open.fade_out(delay - open.delay);
+                cut_gate(gates, open);
+            }),
+            Some(true) => {
+                if let Some(at) = hats.map(|closed| closed.delay).filter(|at| *at > delay).min() {
+                    v.fade_out(at - delay);
+                }
+            }
+            None => {}
+        }
+        // A pad of a choke group cuts off what rings of its group as it starts, itself included,
+        // and is cut off by the next hit of the group that waits for its time in this block.
+        if v.group() > 0 {
+            let group = v.group();
+            let mut next = None::<usize>;
+            for o in self.voices.iter_mut().filter(|o| o.channel == channel && o.group() == group) {
+                if o.delay <= delay {
+                    o.fade_out(delay - o.delay);
+                    cut_gate(&mut self.gates, o);
+                } else {
+                    next = Some(next.map_or(o.delay, |at| at.min(o.delay)));
+                }
+            }
+            if let Some(at) = next {
+                v.fade_out(at - delay);
+            }
+        }
+        v.lane = self.lane;
+        v.id = self.next_voice;
+        self.next_voice = self.next_voice.wrapping_add(1);
+        self.voices.push(v);
+        self.voices.last_mut()
+    }
+
+    /// Plays `note` on `channel` from block frame `at` as the channel's settings have it (its
+    /// chord, for an arpeggio, is in `self.chord`): every note it becomes gets a voice, now or
+    /// waiting for its time. `played` is the key a player holds for it.
+    /// shortcut: the waiting voices keep their frame through a tempo change; schedule them in
+    /// ticks if arpeggios drift audibly under tempo automation.
+    fn play_note(&mut self, channels: &[Channel], channel: usize, note: &Played, at: usize, tps: f64, played: Option<(usize, u8)>) {
+        let mut events = std::mem::take(&mut self.events);
+        events.clear();
+        channel::expand(channels, channel, note, &self.chord, &mut events);
+        // In the order they sound, so each finds the notes before it.
+        events.sort_unstable_by(|a, b| a.at.total_cmp(&b.at));
+        // On mono channels with portamento what it becomes waits for its frame ([`Waiting`]), to
+        // be started in order with all else as the stretch is played. A key pressed between
+        // blocks starts what starts with it at once.
+        let start = self.elapsed + at as u64;
+        let now = if self.horizon > 0 { start } else { start + 1 };
+        for e in &events {
+            let frame = start + (e.at / tps) as u64;
+            // What a voice draws at random it draws from the note it comes from, and where in that it is.
+            let (gate, seed) = (e.len / tps, note.seed.wrapping_add(e.at as u32));
+            match channels.get(e.channel).filter(|ch| waits(ch)) {
+                Some(ch) if frame >= now => {
+                    let next = Waiting { frame, order: self.made, channel: ch.id, event: *e, tps, played, seed, lane: self.note_lane };
+                    self.made += 1;
+                    wait_for(&mut self.waiting, &mut self.cut, MAX_WAITING, next);
+                }
+                _ => self.start(channels, e, frame.saturating_sub(self.elapsed) as usize, gate, played, seed),
+            }
+        }
+        self.events = events;
+    }
+
+    /// Plays the note at `index` of `notes`, those written for channel `id` (at `channel` in the
+    /// rack), from block frame `at`: the first note of a chord plays the chord's arpeggio, on a
+    /// channel with one, and the rest of it nothing.
+    fn play_written(
+        &mut self,
+        channels: &[Channel],
+        channel: usize,
+        (notes, index): (&[loopcraft_project::Note], usize),
+        id: u32,
+        at: usize,
+        tps: f64,
+    ) {
+        let Some(n) = notes.get(index) else { return };
+        self.chord.clear();
+        if channels.get(channel).is_some_and(|ch| ch.settings.arp() != 0) {
+            // A chord is one arpeggio: its first note plays it, over the keys that start with it.
+            let mut chord = notes.iter().filter(|m| !m.muted && !m.slide && m.start == n.start);
+            if chord.next().is_some_and(|first| !std::ptr::eq(first, n)) {
+                return;
+            }
+            self.chord.extend(std::iter::once(n).chain(chord).take(MAX_CHORD).map(|m| Tone {
+                key: m.key,
+                cutoff: m.cutoff,
+                resonance: m.resonance,
+                release: m.release,
+                porta: m.porta,
+            }));
+            Tone::order(&mut self.chord);
+        }
+        // The seed of a random arpeggio is where the note is written.
+        let note = Played {
+            key: n.key,
+            vel: n.vel,
+            pan: n.pan,
+            fine: n.fine.clamp(-100.0, 100.0) / 100.0,
+            cutoff: n.cutoff,
+            resonance: n.resonance,
+            release: n.release,
+            len: f64::from(n.len.max(1)),
+            seed: n.start.wrapping_mul(131).wrapping_add(id),
+            porta: n.porta,
+        };
+        self.play_note(channels, channel, &note, at, tps, None);
+    }
+
+    /// Whether something sounds, or starts within the next `frames` ([`Waiting`]): a render's
+    /// tail goes on through a silent gap before an echo that comes in it.
+    pub(crate) fn sounds_within(&self, frames: usize) -> bool {
+        !self.voices.is_empty() || self.waiting.peek().is_some_and(|w| w.frame < self.elapsed.saturating_add(frames as u64))
+    }
+
+    /// Starts what waits ([`Waiting`]) before frame `upto` of the renderer's clock, in the order
+    /// of their frames, each on its channel wherever the rack has moved it (none if it is gone)
+    /// and held for its ticks at the tempo playing now: for what the song played that starts in
+    /// its tail, the tempo it last played at; for a key played with the song stopped, the tempo
+    /// it was played at.
+    fn play_later(&mut self, channels: &[Channel], upto: u64) {
+        while let Some(w) = self.waiting.peek().filter(|w| w.frame < upto).copied() {
+            self.waiting.pop();
+            if let Some(index) = channels.iter().position(|ch| ch.id == w.channel) {
+                let e = Event { channel: index, ..w.event };
+                // (Only a key a player holds has `played`: the song's notes have none.)
+                let song = w.played.is_none();
+                let tps = if (self.playing || song) && self.tps > 0.0 { self.tps } else { w.tps };
+                // What an Envelope Controller hears of it ends where the lane it came from is cut.
+                let lane = std::mem::replace(&mut self.note_lane, w.lane);
+                self.start(channels, &e, w.frame.saturating_sub(self.elapsed) as usize, e.len / tps, w.played, w.seed);
+                self.note_lane = lane;
+            }
+        }
+    }
+
+    /// Starts the voice of `e` at block frame `at`, held for `gate` frames, and ends what it cuts
+    /// off: on a mono channel the note before it (which, still held and with portamento set,
+    /// glides to the new key instead), the notes of the channels its cut group cuts, and the
+    /// oldest held note of a channel at its polyphony limit. A portamento note (`e.porta`) that
+    /// starts a voice of its own starts, at its first frame, at the pitch its channel played
+    /// before it ([`Struck`]) and glides to its own over the channel's porta time.
+    /// Keeps `new` for the Envelope Controllers, as many of a kind (built-in instruments' notes,
+    /// hosted ones') as there is room for voices or queued notes of that kind, and the notes of one
+    /// kind never push out the other's. Hosted notes are kept as their queue keeps them: when it
+    /// is full, the one started longest ago makes way. A built-in note's gate goes with its voice
+    /// ([`Renderer::spawn`] steals the oldest, and its gate with it), and is kept after its voice
+    /// lets go of it (a glide moved on, it rang out, it never found one) until the controllers have
+    /// heard the block it ends in: there is room for one a voice and as many again
+    /// ([`MAX_BUILT_IN_GATES`]). Only past that does one of those make way: one the controllers
+    /// heard start in a block before, the one that ends first; else the one that ends first.
+    /// A project without an Envelope Controller keeps none ([`Renderer::enveloping`]).
+    fn keep_gate(&mut self, new: Gate) {
+        if !self.enveloping {
+            return;
+        }
+        let kept = self.gates.iter().filter(|g| g.hosted == new.hosted).count();
+        if new.hosted {
+            if kept < MAX_VOICES {
+                self.gates.push(new);
+            } else if let Some(oldest) = self.gates.iter_mut().filter(|g| g.hosted).min_by_key(|g| g.seq) {
+                *oldest = new;
+            }
+            return;
+        }
+        let unvoiced = |g: &&mut Gate| !g.hosted && !g.voiced;
+        // (A note started in this block, `on` from 0, has its start still to be heard.)
+        let least = |a: &&mut Gate, b: &&mut Gate| (a.on >= 0.0).cmp(&(b.on >= 0.0)).then(a.end().total_cmp(&b.end()));
+        match self.gates.iter_mut().filter(unvoiced).min_by(least) {
+            Some(gone) if kept >= MAX_BUILT_IN_GATES => *gone = new,
+            _ => self.gates.push(new),
+        }
+    }
+
+    fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(usize, u8)>, seed: u32) {
+        let Some(ch) = channels.get(e.channel) else { return };
+        self.gate_seq = self.gate_seq.wrapping_add(1);
+        let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
+        let new = Gate {
+            id: ch.id,
+            played,
+            lane: self.note_lane,
+            hosted,
+            seq: self.gate_seq,
+            voiced: false,
+            on: at as f64,
+            off: at as f64 + gate.max(0.0),
+            cut: f64::INFINITY,
+        };
+        // A hosted instrument plays its notes itself: they wait for its block. What the Envelope
+        // Controllers hear of it is kept as that queue keeps it: a note it has no room for is
+        // dropped, and heard by none.
+        if hosted {
+            if self.pending.len() < MAX_VOICES {
+                self.pending.push(Pending {
+                    channel: e.channel,
+                    key: e.key,
+                    played,
+                    lane: self.note_lane,
+                    vel: e.vel,
+                    on: at as f64,
+                    gate: gate.max(0.0),
+                    started: false,
+                    ended: false,
+                });
+                self.keep_gate(new);
+            }
+            return;
+        }
+        self.keep_gate(new);
+        let s = &ch.settings;
+        let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
+        let held = |v: &&mut Voice| v.channel == e.channel && v.held_at(at);
+        if s.mono()
+            && s.porta() > 0.0
+            && let Some(v) = self.voices.iter_mut().rfind(held)
+        {
+            // The voice is held for the new note; its gate is handed over at its frame
+            // ([`Renderer::take_or_restart`]), so a cut before then ends the note it plays.
+            v.legato(at, gate, played);
+            // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
+            let glide = Some((f32::from(e.key) + e.fine, frames));
+            // Should the voice end before then, the note starts one of its own there, cut off
+            // where a note of another channel already cuts this one off ([`cut_taken`] for those after).
+            let cut = v.cut_at();
+            let cut = if cut.is_finite() { self.elapsed + cut as u64 } else { u64::MAX };
+            let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq, cut };
+            let at = self.elapsed + at as u64;
+            let handoff = Handoff { voice: v.id, channel: ch.id, slide: 0, at, shift: Some((e.cutoff, e.resonance)), glide, note: Some(again) };
+            queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
+            return;
+        }
+        let cut = self.make_room(channels, e, at);
+        self.voice_note(channels, e, at, (gate, played, seed, self.gate_seq), cut);
+    }
+
+    /// What a note `e` that starts a voice of its own at block frame `at` cuts off: the notes of
+    /// its cut group and, past the channel's polyphony, its oldest held ones. Answers the block
+    /// frame a note waiting to start cuts it off at, if one does.
+    fn make_room(&mut self, channels: &[Channel], e: &Event, at: usize) -> Option<usize> {
+        let ch = channels.get(e.channel)?;
+        let held = |v: &&mut Voice| v.channel == e.channel && v.held_at(at);
+        // A waiting note that cuts this one off does so when its time comes. What is cut off is
+        // let go for the Envelope Controllers there too.
+        let mut cut = None;
+        let frame = self.elapsed + at as u64;
+        for v in &mut self.voices {
+            // (One that started before, in this block or one before it, not with it.)
+            if (v.delay < at || v.started_before()) && channel::cuts(channels, e.channel, v.channel) {
+                v.choke(at);
+                cut_gate(&mut self.gates, v);
+                cut_taken(&mut self.handoffs, v.id, frame);
+            } else if v.delay > at && channel::cuts(channels, v.channel, e.channel) {
+                cut = Some(cut.map_or(v.delay, |c: usize| c.min(v.delay)));
+            }
+        }
+        let max = usize::from(ch.settings.max_voices());
+        let over = (self.voices.iter_mut().filter(held).count() + 1).saturating_sub(max);
+        for v in self.voices.iter_mut().filter(held).take(if max > 0 { over } else { 0 }) {
+            v.choke(at);
+            cut_gate(&mut self.gates, v);
+            cut_taken(&mut self.handoffs, v.id, frame);
+        }
+        cut
+    }
+
+    /// Starts a voice for `e` at block frame `at`, held for `gate` frames, with the step it
+    /// plays, its seed and the [`Gate::seq`] of its gate (`cue`), cut off at block frame `cut`
+    /// if a note waits to do so. Answers whether it started.
+    fn voice_note(
+        &mut self,
+        channels: &[Channel],
+        e: &Event,
+        at: usize,
+        (gate, played, seed, cue): (f64, Option<(usize, u8)>, u32, u64),
+        cut: Option<usize>,
+    ) -> bool {
+        let Some(ch) = channels.get(e.channel) else { return false };
+        let s = &ch.settings;
+        let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
+        if let Some(v) = self.spawn(channels, e.channel, e.key, e.vel, e.pan, at, gate, 0.0, None) {
+            if e.fine != 0.0 {
+                v.tune(e.fine);
+            }
+            // At its first frame it notes its pitch for the portamento notes after it; a
+            // portamento note there finds the note before it, to glide in from ([`Struck`]).
+            v.onset = true;
+            v.porta_in = (e.porta && s.porta() > 0.0).then_some(frames);
+            if (e.cutoff, e.resonance) != (0.0, 0.0) {
+                v.shift_filter(ch, e.cutoff, e.resonance);
+            }
+            if e.release != 0.0 {
+                v.stretch_release(e.release);
+            }
+            v.played = played;
+            v.cue = cue;
+            v.seed(seed);
+            if let Some(cut) = cut {
+                v.choke(cut);
+            }
+        }
+        // The new note may be cut off already, by a note waiting for its time.
+        let Some(v) = self.voices.last().filter(|v| v.cue == cue) else { return false };
+        voice_gate(&mut self.gates, v);
+        true
+    }
+
+    /// Plays what `clip` holds in `[t0, t1)`, the clip lying from song tick `start` to `end`: the
+    /// stretch of its pattern there goes into `spans`, its audio starts a voice. `delay` gives the
+    /// block frame of a song tick.
+    fn place(
+        &mut self,
+        project: &Project,
+        channels: &[Channel],
+        clip: &Clip,
+        (start, end): (f64, f64),
+        (t0, t1): (f64, f64),
+        delay: impl Fn(f64) -> usize,
+        tps: f64,
+        spans: &mut Vec<realtime::Span>,
+    ) {
+        let offset = f64::from(clip.offset);
+        match clip.source {
+            ClipSource::Pattern { index } => {
+                let (a, b) = (t0.max(start), t1.min(end));
+                if a < b {
+                    spans.push((index, a - start + offset, b - start + offset, start - offset, self.lane));
+                }
+            }
+            ClipSource::Automation { .. } => {}
+            ClipSource::Audio { channel } => {
+                let starts_now = start >= t0 && start < t1;
+                let resumes = self.seeked && start < t0 && end > t0;
+                if (starts_now || resumes)
+                    && let Some(ch) = project.channels.iter().position(|c| c.id == channel)
+                    && project.channel_audible(ch)
+                {
+                    let from = if starts_now { start } else { t0 };
+                    let root = channels.get(ch).map_or(60.0, |c| c.plugin.get(loopcraft_project::sampler::ROOT)) as u8;
+                    let (left, props) = ((end - from) / tps, clip.audio);
+                    // Under a tempo curve the clip has a copy of its own, made along the curve (which
+                    // a performance, past the song's end, does not play).
+                    let own = if self.performing() {
+                        None
+                    } else {
+                        self.stretched.clip(channel, clip, from - start).map(|(copy, secs)| (copy.clone(), secs))
+                    };
+                    // A clip with a stretch of its own plays its own copy, from as far in as the clip is.
+                    let stretched = project.channels.get(ch).filter(|_| props.stretched());
+                    let copy = stretched.and_then(|c| self.stretched.own(&c.plugin, &self.bank, &props, sane_tempo(project.tempo))).cloned();
+                    // One that is only repitched runs through its sample that much faster.
+                    let repitched = !props.stretched() && props.pitch() != 1.0;
+                    let mut into = (from - start + offset) / tps / f64::from(self.sample_rate);
+                    if repitched {
+                        into *= props.pitch();
+                    }
+                    self.spare.clip = true;
+                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, delay(from), left, into, copy.as_ref());
+                    if let (Some(v), Some((copy, secs))) = (voice.as_deref_mut(), own) {
+                        v.play_copy(copy, secs);
+                    }
+                    if let Some(v) = voice.as_deref_mut().filter(|_| repitched) {
+                        v.tune(props.transpose + props.fine / 100.0);
+                    }
+                    if let Some(v) = voice.as_deref_mut().filter(|_| starts_now && props.frozen != 0) {
+                        v.open();
+                    }
+                    // A plain clip leaves its voice as any note's.
+                    if let Some(v) = voice.filter(|_| props != Default::default()) {
+                        let fades = (f64::from(props.fade_in) / tps, f64::from(props.fade_out) / tps);
+                        let gain = db_to_gain(props.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1));
+                        v.shape(gain, fades, (props.curve_in, props.curve_out), (from - start) / tps, left, props.reversed);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Plays what the lanes play in `[t0, t1)` ([`perform`]): each launched clip goes round from
+    /// its own start, its passes laid end to end from the line it was launched at (a clip that
+    /// plays once has the one).
+    fn launched(
+        &mut self,
+        project: &Project,
+        channels: &[Channel],
+        (t0, t1): (f64, f64),
+        delay: impl Fn(f64) -> usize + Copy,
+        tps: f64,
+        spans: &mut Vec<realtime::Span>,
+    ) {
+        for track in 0..self.perform.lanes.len() {
+            let Some(play) = self.perform.lanes.get(track).and_then(|lane| lane.playing) else { continue };
+            let Some(clip) = project.clips.get(play.clip).filter(|_| project.track_audible(track)) else { continue };
+            let len = f64::from(clip.len.max(1));
+            let mut pass = if play.mode.loops() { ((t0 - play.origin) / len).floor().max(0.0) } else { 0.0 };
+            self.lane = track + 1;
+            loop {
+                let start = play.origin + pass * len;
+                if start >= t1 || (pass > 0.0 && !play.mode.loops()) {
+                    break;
+                }
+                self.place(project, channels, clip, (start, start + len), (t0, t1), delay, tps, spans);
+                pass += 1.0;
+            }
+            self.lane = 0;
+        }
+    }
+
+    /// Starts every note whose start lies in `[t0, t1)`. `frame0` is the block frame of song tick
+    /// `from`, which is `t0` or before it.
+    fn trigger(&mut self, channels: &[Channel], (t0, t1): (f64, f64), (from, frame0): (f64, usize), tps: f64) {
+        let project = self.project.clone();
+        let channel_index = |id: u32| project.channels.iter().position(|c| c.id == id);
+        let delay = |tick: f64| frame0 + ((tick - from) / tps).max(0.0) as usize;
+        // The scratch is taken for the stretch, so that the notes can be started while it is read.
+        let (mut spans, mut slides) = (std::mem::take(&mut self.mix.spans), std::mem::take(&mut self.mix.slides));
+        spans.clear();
+        slides.clear();
+        match self.mode {
+            PlayMode::Pattern(i) => spans.push((i, t0, t1, 0.0, 0)),
+            PlayMode::Song if self.performing() => self.launched(&project, channels, (t0, t1), delay, tps, &mut spans),
+            PlayMode::Song => {
+                for clip in project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)) {
+                    self.place(&project, channels, clip, (f64::from(clip.start), f64::from(clip.end())), (t0, t1), delay, tps, &mut spans);
+                }
+            }
+        }
+        // Swing delays every second sixteenth by up to a third of a step.
+        let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(loopcraft_project::STEP) / 3.0;
+        let ms = tps * f64::from(self.sample_rate) / 1000.0;
+        let mut found = 0u32;
+        for &(pattern, a, b, shift, lane) in &spans {
+            // Its notes ring as long as they are written, as in the arrangement; what an Envelope
+            // Controller hears of them ends where their lane is cut.
+            self.note_lane = lane;
+            let Some(pat) = project.patterns.get(pattern) else { continue };
+            for (&id, notes) in &pat.notes {
+                let Some((ch, live)) = channel_index(id).and_then(|ch| Some((ch, channels.get(ch)?))) else { continue };
+                let swung = |n: &loopcraft_project::Note| channel::start(live, n.start, swing, ms);
+                // Every block looks at every note of the patterns under the playhead, and nearly all
+                // of them start nowhere near it: those are told by their written start alone.
+                let near = channel::near(live, a, b, swing, ms);
+                let due = |n: &loopcraft_project::Note| near.contains(&n.start) && !n.muted && swung(n) >= a && swung(n) < b;
+                if !notes.iter().any(due) || !project.channel_audible(ch) {
+                    continue;
+                }
+                let later = self.mix.defers.get(ch).is_some_and(|d| *d != NEVER);
+                for (index, n) in notes.iter().enumerate().filter(|(_, n)| due(n)) {
+                    let at = delay(swung(n) + shift);
+                    if n.slide {
+                        let (len, fine) = (f64::from(n.len.max(1)), n.fine.clamp(-100.0, 100.0) / 100.0);
+                        slides.push((ch, at, f32::from(n.key) + fine, len / tps));
+                        continue;
+                    }
+                    if later {
+                        let (order, pattern, index, channel) = (found, pattern as u32, index as u32, ch as u32);
+                        found = found.wrapping_add(1);
+                        put_off(&mut self.later, MAX_LATER, Later { at, order, pattern, id, index, channel, lane });
+                    } else {
+                        self.play_written(channels, ch, (notes, index), id, at, tps);
+                    }
+                }
+            }
+        }
+        // The notes what waits ([`Waiting`]) may glide into, in the order they fall in the stretch:
+        // each finds what was waiting for the frames before it started and has room as it would
+        // have had in any size of block.
+        let mut later = std::mem::take(&mut self.later);
+        later.sort_unstable_by_key(Later::due);
+        for l in &later {
+            let Some(notes) = project.patterns.get(l.pattern as usize).and_then(|p| p.notes.get(&l.id)) else { continue };
+            self.play_later(channels, self.elapsed + l.at as u64);
+            self.note_lane = l.lane;
+            self.play_written(channels, l.channel as usize, (notes, l.index as usize), l.id, l.at, tps);
+        }
+        later.clear();
+        self.later = later;
+        self.note_lane = 0;
+        // What waits, the notes just started with it, in the order they fall in the stretch.
+        self.play_later(channels, self.elapsed + delay(t1) as u64);
+        // Once every note of this stretch has its voice, so a slide also bends the ones it starts with.
+        for &(ch, at, key, frames) in &slides {
+            // Its glide waits for its frame, as a legato note's does ([`Handoff`]).
+            let glide = Some((key, frames));
+            self.slide_seq = self.slide_seq.wrapping_add(1).max(1);
+            let slide = self.slide_seq;
+            let mut bends = false;
+            for v in self.voices.iter_mut().filter(|v| v.channel == ch && v.held_at(at)) {
+                let handoff = Handoff { voice: v.id, channel: v.channel_id, slide, at: self.elapsed + at as u64, shift: None, glide, note: None };
+                queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
+                bends = true;
+            }
+            // With none held now, it waits all the same: a legato note there may start a voice
+            // of its own for it to bend ([`Renderer::taken_at`]).
+            if !bends && let Some(channel) = channels.get(ch).map(|c| c.id) {
+                let handoff = Handoff { voice: u64::MAX, channel, slide, at: self.elapsed + at as u64, shift: None, glide, note: None };
+                queue_handoff(&mut self.handoffs, MAX_HANDOFFS, handoff);
+            }
+        }
+        (self.mix.spans, self.mix.slides) = (spans, slides);
+        self.seeked = false;
+    }
+
+    /// The time signature in force at `pos`: the song's there in song mode ([`Project::bars`]), the
+    /// base one, counted from 0, inside a pattern.
+    fn metre(&self, pos: f64) -> Section {
+        metre(&self.bars, self.mode, pos)
+    }
+
+    /// Schedules the metronome's clicks on the beats in `[t0, t1)` (higher on the bar); `frame` is
+    /// the block frame of `t0`. The beats are those of `count`, a bar counted from 0, for the
+    /// lead-in, else those of the signature in force where each falls.
+    fn click(&mut self, t0: f64, t1: f64, frame: usize, tps: f64, count: Option<Section>) {
+        let (bars, mode) = (&self.bars, self.mode);
+        let metre = |at: f64| count.unwrap_or_else(|| metre(bars, mode, at));
+        let first = metre(t0);
+        let (from, beat) = (f64::from(first.tick), f64::from(first.beat));
+        let mut at = from + ((t0 - from) / beat).ceil() * beat;
+        while at < t1 {
+            let metre = metre(at);
+            let high = (at - f64::from(metre.tick)) % f64::from(metre.len) == 0.0;
+            // As late as the mix is, so a click still falls on its beat.
+            self.clicks.push((self.latency() + frame + ((at - t0) / tps) as usize, 0.0, if high { 1760.0 } else { 880.0 }));
+            at += f64::from(metre.beat);
+        }
+    }
+
+    /// Plays the lead-in into a block of `frames` and answers with the frame the song moves from
+    /// (`frames` while the lead-in lasts). The playhead stays where it is.
+    fn lead_frames(&mut self, frames: usize, tps: f64) -> usize {
+        let Some(left) = self.lead else { return 0 };
+        if left.is_infinite() {
+            return frames;
+        }
+        // The count is a bar like the one the song starts in, clicked from its first beat.
+        let count = Section { tick: 0, ..self.metre(self.pos) };
+        let (n, at) = (((left / tps).ceil() as usize).min(frames), f64::from(count.len) - left);
+        self.click(at, at + left.min(n as f64 * tps), 0, tps, Some(count));
+        let left = left - n as f64 * tps;
+        self.lead = (left > 0.0).then_some(left);
+        n
+    }
+
+    /// Plays the block of `frames` on at `tps` ticks a frame, and answers with the frame the song
+    /// stands from (`frames` when it plays to the end of the block).
+    fn advance(&mut self, channels: &[Channel], frames: usize, tps: f64) -> usize {
+        // A song that ended with the block before stops here, before the tempo past its end (its
+        // last tempo clip has run out there) takes over: what rings on in its tail, and what
+        // starts there ([`Waiting`]), keeps the tempo it ended at.
+        if !self.looping
+            && self.lead.is_none()
+            && let (_, Some(end)) = self.wrap()
+            && self.pos >= end
+        {
+            self.playing = false;
+            return 0;
+        }
+        // A tempo change keeps held notes and audio clips their length in ticks.
+        if self.tps > 0.0 && self.tps != tps {
+            let by = self.tps / tps;
+            for v in self.voices.iter_mut().filter(|v| v.gate.is_finite()) {
+                v.stretch(by);
+            }
+            // And the notes an Envelope Controller hears with them: what is left of each, from
+            // where it starts or the block does, is as many ticks as before.
+            // (Where a waiting note cuts one keeps its frame, as the waiting note does: [`Gate::cut`].)
+            let stretch = |on: f64, off: f64| {
+                let from = on.max(0.0);
+                from + (off - from).max(0.0) * by
+            };
+            for g in self.gates.iter_mut().filter(|g| g.off.is_finite()) {
+                g.off = stretch(g.on, g.off);
+            }
+            // A hosted instrument's queued notes the same, so that each ends where its gate does.
+            for p in self.pending.iter_mut().filter(|p| p.gate.is_finite()) {
+                p.gate = stretch(p.on, p.on + p.gate) - p.on;
+            }
+        }
+        self.tps = tps;
+        let mut frame = self.lead_frames(frames, tps);
+        // Counting in, the song stands where it is.
+        self.parts(0, frame, 0.0);
+        while self.playing && frame < frames {
+            let (start, end) = self.wrap();
+            if let Some(end) = end
+                && self.pos >= end
+            {
+                if self.looping {
+                    self.pos = start;
+                    self.seeked = true;
+                } else {
+                    self.playing = false;
+                    break;
+                }
+            }
+            // Where the playhead has landed (a wrap here, a jump or a seek before), its clock is read
+            // off the tempo map; played on from there, it runs on by the frames played.
+            self.anchor();
+            // A marker that acts, or a jump that waits, cuts the stretch short where it lies.
+            let stop = self.next_stop(end);
+            let end = stop.map_or(end, |(at, _)| Some(end.map_or(at, |end| end.min(at))));
+            let left = end.map_or(usize::MAX, |e| (((e - self.pos) / tps).ceil() as usize).max(1));
+            let n = (frames - frame).min(left);
+            let t1 = self.pos + n as f64 * tps;
+            if self.metronome {
+                self.click(self.pos, t1, frame, tps, None);
+            }
+            // While performing, the stretch is cut where a lane switches, for the switch to fall there.
+            let (until, mut at) = (end.map_or(t1, |e| t1.min(e)), self.pos);
+            loop {
+                let line = if self.performing() { self.switch(at, frame + ((at - self.pos) / tps) as usize) } else { None };
+                let to = line.map_or(until, |line| line.min(until));
+                self.trigger(channels, (at, to), (self.pos, frame), tps);
+                if to >= until {
+                    break;
+                }
+                at = to;
+            }
+            self.parts(frame, frame + n, tps);
+            self.pos = t1;
+            self.secs += n as f64 / f64::from(self.sample_rate);
+            self.clock_frames = self.clock_frames.saturating_add(n as i64);
+            self.clock_at = t1;
+            frame += n;
+            if let Some((at, marker)) = stop.filter(|(at, _)| t1 >= *at) {
+                // A pause or stop lets every note go: for the Envelope Controllers, where the
+                // marker is. What started before it in this block stays heard.
+                let gates = std::mem::take(&mut self.gates);
+                self.act(at, marker);
+                let cut = frame as f64;
+                self.gates = gates;
+                if !self.playing {
+                    self.gates.retain_mut(|g| {
+                        g.off = g.off.min(cut);
+                        g.on < cut
+                    });
+                }
+            }
+        }
+        // A song that has run to its end (it stopped in the block, or stops as the next starts)
+        // keeps the tempo it ended at for what rings on after it.
+        if !self.looping
+            && self.lead.is_none()
+            && let (_, Some(end)) = self.wrap()
+            && self.pos >= end
+        {
+            self.ended_tempo = Some(self.block_tempo);
+        }
+        frame
+    }
+
+    /// Reads the song's clock off the tempo map where the playhead is, unless it is where the clock
+    /// last got to by playing ([`Renderer::secs`]).
+    fn anchor(&mut self) {
+        if self.clock_at != self.pos || self.clock_mode != self.mode {
+            self.secs = match self.mode {
+                PlayMode::Song => self.tempos.secs(&self.project, self.pos),
+                PlayMode::Pattern(_) => self.pos / f64::from(PPQ) * 60.0 / f64::from(sane_tempo(self.project.tempo)),
+            };
+            // Rounded to a frame once, here: from here on whole frames are added to it.
+            // (A float cast to an integer saturates, and is 0 for what is not a number.)
+            self.clock_frames = (self.secs * f64::from(self.sample_rate)).round() as i64;
+            (self.clock_at, self.clock_mode) = (self.pos, self.mode);
+        }
+    }
+
+    /// Notes where the song is at the start of each part of the block a hosted plugin is handed
+    /// ([`hosted::MAX_BLOCK`] frames) that falls in frames `from..to`: the stretch the playhead plays
+    /// on from where it is now, moving `tps` ticks a frame (0 standing still). A part that plays on
+    /// past `from`, where the song stands from (it ended there), is cut short at `from`: from there
+    /// a plugin is told the song stands where it stopped, at the tempo it ended at.
+    fn parts(&mut self, from: usize, to: usize, tps: f64) {
+        if tps <= 0.0 && from < to && self.transports.last().is_some_and(|(at, t)| t.playing && *at < from) {
+            self.part(from, from, tps);
+        }
+        loop {
+            // The next part starts [`hosted::MAX_BLOCK`] frames into the block after the one the
+            // last part started in.
+            let at = self.transports.last().map_or(0, |(at, _)| (at / hosted::MAX_BLOCK).saturating_add(1).saturating_mul(hosted::MAX_BLOCK));
+            if at >= to {
+                break;
+            }
+            self.part(at, from, tps);
+        }
+    }
+
+    /// Notes where the song is at frame `at` of the block, for [`Renderer::parts`] of `from..` at `tps`.
+    fn part(&mut self, at: usize, from: usize, tps: f64) {
+        let ahead = if tps > 0.0 { at.saturating_sub(from) } else { 0 };
+        let pos = self.pos + ahead as f64 * tps;
+        let secs = self.secs + ahead as f64 / f64::from(self.sample_rate);
+        // In the frames of the rate the plugins run at: copies still loaded at an earlier one
+        // (the output changed rate, and their new copies are on the way) count in theirs.
+        let loaded = self.hosts.rate();
+        let samples = if loaded == self.sample_rate || !(loaded.is_finite() && loaded > 0.0) {
+            self.clock_frames.saturating_add(ahead as i64)
+        } else {
+            (secs * f64::from(loaded)).round() as i64
+        };
+        let mut transport = host_transport(pos, &self.metre(pos), self.block_tempo, tps > 0.0, (secs, samples));
+        let quarters = |tick: f64| tick / f64::from(PPQ);
+        transport.cycle = self.loop_region().map(|(start, end)| hosted::Cycle {
+            start: quarters(start),
+            end: quarters(end),
+            start_seconds: self.tempos.secs(&self.project, start),
+            end_seconds: self.tempos.secs(&self.project, end),
+        });
+        self.transports.push((at, transport));
+    }
+
+    /// Renders the next block into interleaved stereo `out` (`out.len() / 2` frames). A warm
+    /// renderer allocates nothing here (see [`realtime`]); what it does allocate it counts.
+    pub fn render(&mut self, out: &mut [f32]) {
+        // Where the playhead wraps or jumps inside `out`, one block ends and another starts: the
+        // one after reads its tempo where the playhead lands, plays at it, and hands a hosted
+        // plugin a block of its own that starts there.
+        let mut rest = out;
+        loop {
+            // A playhead that stands where the loop wraps goes round before its block reads the tempo.
+            if self.playing
+                && self.looping
+                && self.lead.is_none()
+                && let (start, Some(end)) = self.wrap()
+                && self.pos >= end
+            {
+                self.pos = start;
+                self.seeked = true;
+            }
+            let frames = rest.len() / 2;
+            let n = self.turn(frames);
+            let (now, later) = rest.split_at_mut(if n < frames { 2 * n } else { rest.len() });
+            self.render_block(now);
+            if later.is_empty() {
+                return;
+            }
+            rest = later;
+        }
+    }
+
+    /// The frames from the playhead to where it next wraps or jumps (or a marker that acts, a jump
+    /// that waits for its line), or to the end of the count-in, at the tempo it plays at; `frames`
+    /// when that is not inside them, or the song stands.
+    fn turn(&self, frames: usize) -> usize {
+        if !self.playing {
+            return frames;
+        }
+        let tps = self.ticks_per_sample(self.block_tempo());
+        let ahead = match self.lead {
+            // The count-in ends a block where it does ([`Renderer::lead_frames`] counts it so): the
+            // song starts in a block of its own, which tells a plugin it plays.
+            Some(left) => left,
+            None => {
+                let (_, end) = self.wrap();
+                let stop = self.next_stop(end).map(|(at, _)| at);
+                // (The end of a song that does not loop is no turn: it ends there, at the tempo it ended at.)
+                let wraps = end.filter(|_| self.looping);
+                let Some(at) = wraps.into_iter().chain(stop).reduce(f64::min) else { return frames };
+                at - self.pos
+            }
+        };
+        // As [`Renderer::advance`] counts the frames to it.
+        let n = (ahead / tps).ceil();
+        if n.is_finite() && n >= 1.0 && n < frames as f64 { n as usize } else { frames }
+    }
+
+    /// [`Renderer::render`], of a block in which the playhead neither wraps nor jumps (but for
+    /// what [`Renderer::turn`] did not see coming).
+    fn render_block(&mut self, out: &mut [f32]) {
+        let held = self.held();
+        // Automation is read where the block starts, so the notes the block starts play its values.
+        // Its copy of the project is taken for the block, so that the rest can change while it is read.
+        let (project, mut live) = (self.project.clone(), self.live.take());
+        let song = (self.mode == PlayMode::Song).then_some(self.pos);
+        let playing = self.playing;
+        let automated = live.as_mut().is_some_and(|live| {
+            live.playing = playing;
+            live.automate(&project, song, &self.fx)
+        });
+        // What it sends installed plugins is theirs for this block: each takes its share as it
+        // processes it ([`hosted::Sent`]).
+        if let Some(live) = live.as_mut() {
+            std::mem::swap(&mut self.sent, &mut live.sent);
+        }
+        let unstaged = self.block(out, &project, live.as_ref().filter(|_| automated).map_or(&project, |live| &live.project));
+        if let Some(live) = live.as_mut() {
+            std::mem::swap(&mut self.sent, &mut live.sent);
+        }
+        self.live = live;
+        let allocations = unstaged + std::mem::take(&mut self.spare.made) + u32::from(self.held() != held);
+        self.load.allocations = self.load.allocations.saturating_add(allocations);
+    }
+
+    /// Runs each Envelope Controller of `mixer` over the block of `frames` as the notes started so
+    /// far lay it out: a note of its channel (or any, set to the pattern) starts it, and it holds
+    /// while one is held. Its level drives its link from the next block on ([`realtime::Live::automate`]).
+    /// A project without one keeps no notes for them, and spends nothing here ([`Renderer::enveloping`]).
+    fn envelopes(&mut self, channels: &[Channel], mixer: &[Insert], frames: usize) {
+        let now = self.clock;
+        self.clock += frames as f64;
+        if !self.enveloping {
+            return;
+        }
+        self.gates.sort_unstable_by(|a, b| a.on.total_cmp(&b.on));
+        let (gates, fx, sr) = (&self.gates, &mut self.fx, self.sample_rate);
+        for (insert, effects) in mixer.iter().map(|insert| &insert.effects).enumerate() {
+            // One switched off still follows its notes, unheard ([`realtime::Live::automate`]): switched
+            // on again, it drives from where they have taken it, not from where it was switched off.
+            let controllers = effects.iter().enumerate().filter(|(_, slot)| slot.plugin.kind == PluginKind::EnvelopeController);
+            for (n, slot) in controllers {
+                let Some(envelope) = fx.get_mut(insert).and_then(|chain| chain.envelope(n)) else { continue };
+                let p = &slot.plugin;
+                // Set to a channel, the one numbered from 1 in the rack as it is now, heard by its
+                // id; 0 (its channel was deleted), or a number past the rack, is none.
+                let row = |number: f32| (number.round() as usize).checked_sub(1).and_then(|row| channels.get(row)).map(|ch| ch.id);
+                let channel = (p.get(ev::TRIGGER) >= 0.5).then(|| row(p.get(ev::CHANNEL)));
+                // Its notes are those that start from where it began to listen to them, on the
+                // renderer's clock: one already held then is not, and one that was waiting (an
+                // arpeggio's step, an echo) is, whenever it was queued.
+                let since = envelope.listen(channel, now);
+                let ours = |g: &Gate| channel.is_none_or(|ch| ch == Some(g.id)) && now + g.on >= since;
+                // The notes that started before the block started it then.
+                let mut next = gates.partition_point(|g| g.on < 0.0);
+                let starts = |i: usize| {
+                    let mut hit = false;
+                    while let Some(g) = gates.get(next).filter(|g| g.on < (i + 1) as f64) {
+                        hit |= ours(g);
+                        next += 1;
+                    }
+                    hit
+                };
+                // What is held changes only where a note starts or ends: it is looked for there.
+                let (mut on, mut until) = (false, 0);
+                let held = |i: usize| {
+                    if i >= until {
+                        (on, until) = held_at(gates, ours, i);
+                    }
+                    on
+                };
+                envelope.follow(p, sr, frames, starts, held);
+            }
+        }
+        let block = frames as f64;
+        self.gates.retain_mut(|g| {
+            (g.on, g.off, g.cut) = (g.on - block, g.off - block, g.cut - block);
+            g.end() > 0.0
+        });
+    }
+
+    /// Plays the block of each hosted instrument into its mixer track: the notes that start and end
+    /// in it, at their frames, then what it rings on with. One whose copy is busy (its editor holds
+    /// it) or not loaded sits the block out; the notes it missed reach it at the start of the next.
+    /// Each part of the block is told where the song is at its start ([`Renderer::transports`]),
+    /// at the block's `tempo` past them.
+    fn play_hosted(&mut self, channels: &[Channel], frames: usize, inserts: usize, tempo: f32) {
+        let still = hosted::Transport { tempo: f64::from(tempo), ..hosted::Transport::default() };
+        let span = frames as f64;
+        for (index, ch) in channels.iter().enumerate().filter(|(_, ch)| ch.plugin.kind == PluginKind::HostedInstrument) {
+            self.notes.clear();
+            // A note that ended before it ever reached the instrument (it was busy, then the note
+            // was cut) is never handed to it: its end would come before its start.
+            let lapsed = |p: &Pending| !p.started && p.on + p.gate <= 0.0;
+            for p in self.pending.iter().filter(|p| p.channel == index && !lapsed(p)) {
+                if !p.started && p.on < span {
+                    self.notes.push(Note { at: p.on.max(0.0) as u32, key: p.key, vel: p.vel.clamp(0.0, 1.0), touch: Touch::Key });
+                }
+                if p.on + p.gate < span {
+                    self.notes.push(Note { at: (p.on + p.gate).max(0.0) as u32, key: p.key, vel: 0.0, touch: Touch::Key });
+                }
+            }
+            self.notes.extend(self.touches.iter().filter(|(channel, _)| *channel == index).map(|(_, touch)| *touch));
+            // In the order they sound; at one frame a note ends before the next one starts, and a
+            // touch comes before the notes it is to shape.
+            let starts = |n: &Note| n.touch == Touch::Key && n.vel > 0.0;
+            self.notes.sort_unstable_by(|a, b| a.at.cmp(&b.at).then(starts(a).cmp(&starts(b))));
+            let shared = ch.plugin.hosted.as_deref().and_then(|h| self.hosts.get(h.uid));
+            let played = match shared.map(|shared| shared.try_lock()) {
+                Some(Ok(mut plugin)) => {
+                    // (Only for the plugin they were meant for: not to one the channel named before
+                    // under the same uid, which plays on until the new one is loaded.)
+                    let sent = ch.plugin.hosted.as_deref().filter(|h| self.hosts.plays(h)).map_or(&[][..], |h| self.sent.of(h.uid));
+                    if !sent.is_empty() {
+                        plugin.automate(sent);
+                    }
+                    let [l, r] = &mut self.hosted_out;
+                    for side in [&mut *l, &mut *r] {
+                        side.clear();
+                        side.resize(frames, 0.0);
+                    }
+                    // In blocks no longer than a plugin is told to expect, each with its own notes
+                    // and where the song is at its start.
+                    for (start, end, transport) in hosted::parts(&self.transports, frames, &still) {
+                        let (from, to) = (start as u32, end as u32);
+                        let first = self.notes.partition_point(|n| n.at < from);
+                        let count = self.notes.get(first..).map_or(0, |rest| rest.partition_point(|n| n.at < to));
+                        for n in self.notes.iter_mut().skip(first).take(count) {
+                            n.at -= from;
+                        }
+                        let (Some(bl), Some(br), Some(notes)) = (l.get_mut(start..end), r.get_mut(start..end), self.notes.get(first..first + count))
+                        else {
+                            break;
+                        };
+                        plugin.process(notes, transport, bl, br);
+                    }
+                    true
+                }
+                Some(Err(_)) => false,
+                None => true,
+            };
+            if played {
+                for p in self.pending.iter_mut().filter(|p| p.channel == index) {
+                    p.started |= p.on < span;
+                    p.ended = p.started && p.on + p.gate < span;
+                }
+                let (pl, pr) = pan_gains(ch.pan);
+                let gain = ch.volume.clamp(0.0, 2.0);
+                if shared.is_some()
+                    && let Some([l, r]) = self.mix.bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })
+                {
+                    for (side, out, g) in [(l, &self.hosted_out[0], gain * pl), (r, &self.hosted_out[1], gain * pr)] {
+                        for (x, y) in side.iter_mut().zip(out) {
+                            *x += if y.is_finite() { y * g } else { 0.0 };
+                        }
+                    }
+                }
+            }
+        }
+        // Ended notes are let go (and those of a channel that is no longer a hosted instrument);
+        // the rest move on to the next block.
+        let hosted = |channel: usize| channels.get(channel).is_some_and(|ch| ch.plugin.kind == PluginKind::HostedInstrument);
+        self.pending.retain_mut(|p| {
+            let keep = hosted(p.channel) && !p.ended;
+            p.on -= span;
+            keep
+        });
+        // shortcut: a touch for a copy the interface holds this block is dropped, not kept for the next.
+        self.touches.clear();
+    }
+
+    /// Keeps in mind each legato note of `self.handoffs[heard..upto]` whose voice has played its
+    /// frame, so is still there, as what its channel plays from that frame ([`Struck`]). A note
+    /// whose voice ended before (its sample ran out) starts a voice of its own at its frame,
+    /// played from there though the block has been played past it ([`Voice::late`]), and glides
+    /// in from the pitch last heard if it is a portamento note. `clock` is the renderer's clock
+    /// at the start of the block. Nothing is allocated, but a voice that starts.
+    fn legato_heard(&mut self, channels: &[Channel], clock: u64, heard: usize, upto: usize) {
+        for i in heard..upto {
+            let Some(h) = self.handoffs.get(i).copied() else { break };
+            let (Some(again), Some((to, _))) = (h.note, h.glide) else { continue };
+            if let Some(v) = self.voices.iter().find(|v| v.id == h.voice) {
+                let told = (v.id, v.reached(to - f32::from(v.key)));
+                remember(&mut self.struck, again.channel, h.at, told, sounding(&self.voices));
+                continue;
+            }
+            // Its voice ended playing the note's frame: what it starts plays from there.
+            let at = h.at.saturating_sub(clock) as usize;
+            if self.restart(channels, clock, i) {
+                let last = self.voices.len().saturating_sub(1);
+                // (One still in its amp delay waits for its first frame, as any voice does.)
+                if self.voices.last().is_some_and(|v| v.delay <= at) {
+                    self.onset(channels, last, h.at);
+                }
+                let Some(v) = self.voices.last_mut() else { continue };
+                v.late = true;
+                // The slides there that were to bend the ended voice bend this one, from its first frame.
+                let (id, frames) = (v.id, self.handoffs.partition_point(|s| s.at < h.at)..self.handoffs.partition_point(|s| s.at <= h.at));
+                let mut moved = false;
+                for s in self.handoffs.get_mut(frames).unwrap_or_default() {
+                    if s.voice == h.voice && s.slide != 0 {
+                        s.voice = id;
+                        moved = true;
+                    }
+                }
+                // (Those of this block are found by voice.)
+                if moved {
+                    self.index_by_voice();
+                }
+            }
+        }
+    }
+
+    /// Before block frame `at` (of the block from frame `clock` of the renderer's clock) is
+    /// played: each legato note of `self.handoffs[..due]` at that frame whose voice is no longer
+    /// held (its sample ran out, or a note of another channel cut it off) is played as
+    /// [`Renderer::start`] plays a note there. It takes over the last voice of its channel that
+    /// has started and is held there; with none, it starts a voice of its own. Then each slide
+    /// there whose voice is no longer held bends the last voice of its channel held there that the
+    /// same slide does not bend already, if there is one, as it would have been queued for it. Nothing
+    /// is allocated, but a voice that starts.
+    fn taken_at(&mut self, channels: &[Channel], clock: u64, at: usize, due: usize) {
+        let frame = clock + at as u64;
+        let handoffs = self.handoffs.get(..due).unwrap_or_default();
+        let (from, to) = (handoffs.partition_point(|h| h.at < frame), handoffs.partition_point(|h| h.at <= frame));
+        let mut moved = false;
+        // In the order they were played, as notes there are started: one that starts a voice of
+        // its own may cut off a voice one after it was to take over.
+        for i in from..to {
+            moved |= self.take_or_restart(channels, clock, at, i);
+        }
+        for i in from..to {
+            let Some(h) = self.handoffs.get(i).copied() else { break };
+            if h.slide == 0 || self.voices.iter().any(|v| v.id == h.voice && v.held_at(at)) {
+                continue;
+            }
+            let slides = self.handoffs.get(from..to).unwrap_or_default();
+            // (A voice this slide was queued for already; another slide there bends it all the same.)
+            let bent = |id: u64| slides.iter().any(|s| s.slide == h.slide && s.voice == id);
+            let held = |v: &&Voice| v.channel_id == h.channel && v.held_at(at) && !bent(v.id);
+            let voice = self.voices.iter().rfind(held).map_or(u64::MAX, |v| v.id);
+            if let Some(h) = self.handoffs.get_mut(i) {
+                h.voice = voice;
+            }
+            moved = true;
+        }
+        // (Those of this block are found by voice.)
+        if moved {
+            self.index_by_voice();
+        }
+    }
+
+    /// The legato note of `self.handoffs[i]`, at block frame `at`: its voice, still held there,
+    /// plays its gate from there ([`hand_gate`]); else it takes over the last voice of its
+    /// channel held there, or starts a voice of its own ([`Renderer::taken_at`]). Answers
+    /// whether it did either of those.
+    fn take_or_restart(&mut self, channels: &[Channel], clock: u64, at: usize, i: usize) -> bool {
+        let Some(h) = self.handoffs.get(i).copied() else { return false };
+        let Some(again) = h.note else { return false };
+        if let Some(v) = self.voices.iter_mut().find(|v| v.id == h.voice && v.held_at(at)) {
+            hand_gate(&mut self.gates, v, at, again.cue);
+            return false;
+        }
+        // (A rack edit may have moved the channel since.)
+        let Some(channel) = channels.iter().position(|ch| ch.id == again.channel) else { return false };
+        if let Some(v) = self.voices.iter_mut().rfind(|v| v.channel == channel && v.held_at(at)) {
+            take_over(&mut self.gates, v, at, (again.gate, again.played, again.cue));
+            if again.cut != u64::MAX {
+                v.choke(again.cut.saturating_sub(clock) as usize);
+                voice_gate(&mut self.gates, v);
+            }
+            if let Some(h) = self.handoffs.get_mut(i) {
+                h.voice = v.id;
+            }
+            true
+        } else if self.restart(channels, clock, i) {
+            // It is a note of its own, glided by nothing (not the voice that was to take it,
+            // fading out if it is still there) and kept in mind at its first frame.
+            if let Some(h) = self.handoffs.get_mut(i) {
+                *h = Handoff { voice: u64::MAX, shift: None, glide: None, note: None, ..*h };
+            }
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Starts a voice of its own for the legato note of `self.handoffs[i]`, whose voice has
+    /// ended, at its frame, as [`Renderer::start`] starts one: cutting off what its cut group and
+    /// the polyphony limit say, and cut off where a note of another channel was to cut the ended
+    /// voice off. It is started in the middle of a block, so it plays as one started late does
+    /// ([`Voice::late`]). Answers whether it started. Nothing is allocated, but the voice.
+    fn restart(&mut self, channels: &[Channel], clock: u64, i: usize) -> bool {
+        let Some(h) = self.handoffs.get(i).copied() else { return false };
+        let Some(again) = h.note else { return false };
+        // (A rack edit may have moved the channel since.)
+        let Some(channel) = channels.iter().position(|ch| ch.id == again.channel) else { return false };
+        let e = Event { channel, ..again.event };
+        let at = h.at.saturating_sub(clock) as usize;
+        let waiting = self.make_room(channels, &e, at);
+        let taken = (again.cut != u64::MAX).then(|| again.cut.saturating_sub(clock) as usize);
+        let cut = match (waiting, taken) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
+        if !self.voice_note(channels, &e, at, (again.gate, again.played, again.seed, again.cue), cut) {
+            return false;
+        }
+        // (Its block clock, its LFO's rate and phase, are set as it first plays.)
+        if let Some(v) = self.voices.last_mut() {
+            v.late = true;
+        }
+        true
+    }
+
+    /// Sorts [`Renderer::by_voice`], the places of the block's handoffs, by voice, then frame,
+    /// then the queue's own order. Nothing is allocated.
+    fn index_by_voice(&mut self) {
+        let handoffs = &self.handoffs;
+        let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
+        self.by_voice.sort_unstable_by_key(|&i| key(i));
+    }
+
+    /// The first frame of voice `i`, at `frame` of the renderer's clock: a portamento note glides
+    /// in from the note its channel played before ([`Struck`]), and every note is kept in mind as
+    /// what its channel plays from there.
+    fn onset(&mut self, channels: &[Channel], i: usize, frame: u64) {
+        let Some(v) = self.voices.get_mut(i) else { return };
+        v.onset = false;
+        let Some(ch) = channels.get(v.channel) else { return };
+        let from = glided_from(&self.struck, ch.id, frame, sounding(&self.voices));
+        let Some(v) = self.voices.get_mut(i) else { return };
+        v.glide_in(from);
+        let told = (v.id, v.pitch());
+        remember(&mut self.struck, ch.id, frame, told, sounding(&self.voices));
+    }
+
+    /// What happens at block frame `at` (of the block of `frames` from frame `clock` of the
+    /// renderer's clock) before the voices play it, the block being played up to there: the
+    /// legato notes before it that took over a voice (of `self.handoffs[heard..due]`,
+    /// [`Renderer::legato_heard`]), and the voices that start there, those started first first.
+    /// Each is kept in mind as what its channel plays from there ([`Struck`]); a portamento
+    /// note's voice first finds the note before it to glide in from. Answers the next block
+    /// frame at which something does (`frames` for none; the frame of a legato note or a slide,
+    /// and the frame after a legato note's, once its voice has played it). `heard` is how much of
+    /// the queue is kept in mind and `next` where to look for the next handoff; both only go
+    /// forward. Nothing is allocated.
+    fn onsets_at(
+        &mut self,
+        channels: &[Channel],
+        clock: u64,
+        at: usize,
+        (heard, next): (&mut usize, &mut usize),
+        frames: usize,
+        due: usize,
+    ) -> usize {
+        let frame = clock + at as u64;
+        // (The queue is in the order of its frames. Nothing of the block has been played at its start.)
+        let handoffs = self.handoffs.get(..due).unwrap_or_default();
+        let upto = if at == 0 { *heard } else { handoffs.partition_point(|h| h.at < frame).max(*heard) };
+        while handoffs.get(*next).is_some_and(|h| h.at < frame || (h.at == frame && h.note.is_none())) {
+            *next += 1;
+        }
+        // A legato note or a slide is played before its frame is ([`Renderer::taken_at`]); a
+        // legato note is heard once its voice has played it.
+        let legato = handoffs.get(*next).map(|h| (if h.at > frame { h.at } else { h.at + 1 } - clock) as usize);
+        self.legato_heard(channels, clock, *heard, upto);
+        *heard = upto;
+        if at < frames {
+            self.taken_at(channels, clock, at, due);
+        }
+        // (At the end of the block, what starts with the next waits for it.)
+        for i in 0..self.voices.len() {
+            if self.voices.get(i).is_some_and(|v| v.onset && v.delay <= at && v.delay < frames) {
+                self.onset(channels, i, frame);
+            }
+        }
+        let voice = self.voices.iter().filter(|v| v.onset && v.delay > at).map(|v| v.delay).min();
+        voice.into_iter().chain(legato).min().unwrap_or(frames).min(frames)
+    }
+
+    /// Renders the block of `project` as `live` has its channels, mixer and tempo (the project
+    /// itself, or its copy with automation written in). Answers how many effect chains had to be
+    /// made here, for want of having been staged.
+    fn block(&mut self, out: &mut [f32], project: &Project, live: &Project) -> u32 {
+        let frames = out.len() / 2;
+        let inserts = project.mixer.len().max(1);
+        // The scratch has its size from staging: these fit it only to a block longer than any before.
+        self.mix.bufs.resize_with(inserts, Default::default);
+        self.mix.keys.resize_with(inserts, Default::default);
+        for b in self.mix.bufs.iter_mut().chain(&mut self.mix.keys) {
+            for side in b.iter_mut() {
+                side.clear();
+                side.resize(frames, 0.0);
+            }
+        }
+        self.peaks.resize(inserts, [0.0; 2]);
+
+        let (channels, mixer, tempo) = (&live.channels[..], &live.mixer[..], sane_tempo(live.tempo));
+        // Where the song is as the block starts, for the effects that go by it.
+        let moving = self.playing && self.lead.is_none();
+        let (at, metre) = (self.pos, self.metre(self.pos));
+        let song = more::Song {
+            pos: at - f64::from(metre.tick),
+            tps: if moving { self.ticks_per_sample(tempo) } else { 0.0 },
+            bar: f64::from(metre.len),
+            stopped: !moving,
+        };
+        // Where the song is at the start of each part of the block a hosted plugin is handed, noted
+        // as the playhead passes it ([`Renderer::parts`]). A pause keeps the clock where playing left
+        // it; only a move of the playhead ([`Renderer::seek`], a wrap, a jump) reads it off the map.
+        self.transports.clear();
+        self.block_tempo = tempo;
+        self.anchor();
+        // The notes the block starts, each stretch with what waits for it ([`Waiting`]); then what
+        // waits for the rest of the block, the whole of it when the song stands still.
+        self.horizon = frames;
+        let mut stood = 0;
+        if self.playing {
+            // Which channels' notes may wait, worked out once for every stretch of the block.
+            deferring(channels, &mut self.mix.defers);
+            stood = self.advance(channels, frames, self.ticks_per_sample(tempo));
+        }
+        // The rest stands where the playhead stopped (or stood all along): a song that ends inside
+        // the block is told stopped from the frame it ends at, not from the next part on, and
+        // through its tail at the tempo it ended at.
+        if !self.playing
+            && let Some(ended) = self.ended_tempo
+        {
+            self.block_tempo = ended;
+        }
+        self.anchor();
+        self.parts(stood, frames, 0.0);
+        self.play_later(channels, self.elapsed + frames as u64);
+        // The master pitch is worked out once a block; a change of it is a line across the block.
+        let (from, to) = (self.pitch, live.master_ratio());
+        let glide = (to - from) / frames.max(1) as f32;
+        self.pitch = to;
+        // The legato notes' glides and filters and the slides that take over in this block.
+        let clock = self.elapsed;
+        let due = self.handoffs.partition_point(|h| h.at < clock + frames as u64);
+        // The block is played in stretches, each up to the next frame a note starts or a legato
+        // note takes over at, so what each channel plays is kept in mind in the order it sounds.
+        // Each voice's in the order of their frames (the queue's own order where they share one).
+        self.by_voice.clear();
+        self.by_voice.extend(0..due);
+        self.index_by_voice();
+        // At the block's end what was played at its last frames is kept in mind, and what starts
+        // late for it is played, in a last stretch of none of its own.
+        let (mut lo, mut heard, mut next) = (0, 0, 0);
+        loop {
+            let hi = self.onsets_at(channels, clock, lo, (&mut heard, &mut next), frames, due).max(lo);
+            let (bufs, spare, bends, gates, struck) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates, &mut self.struck);
+            let (handoffs, by_voice) = (self.handoffs.get(..due).unwrap_or_default(), self.by_voice.as_slice());
+            let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
+            self.voices.retain_mut(|v| {
+                // (`delay` is the block frame the voice starts at until the block has been played;
+                // a voice started late plays from there.)
+                let late = std::mem::take(&mut v.late);
+                let (id, start) = (v.id, if late { v.delay } else { v.delay.max(lo) });
+                // What takes the voice over in this stretch; in its first, all before it too.
+                let from_frame = if v.delay >= lo || late { 0 } else { clock + lo as u64 };
+                let first = by_voice.partition_point(|&i| key(i) < (id, from_frame, 0));
+                let after = by_voice.partition_point(|&i| key(i) < (id, clock + hi as u64, 0));
+                let mut mine = by_voice.get(first..after).unwrap_or_default().iter().filter_map(|&i| handoffs.get(i)).peekable();
+                let mut sound = || {
+                    let ch = channels.get(v.channel)?;
+                    if lo == 0 || late {
+                        v.follow(ch);
+                        v.clock(at, song.tps, tempo);
+                    }
+                    let (pl, pr) = pan_gains(ch.pan + v.pan);
+                    let gain = ch.volume.clamp(0.0, 2.0) * v.vel;
+                    let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
+                    // The channel's pitch wheel glides across the block as the master pitch does.
+                    let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
+                    let bend_glide = (bending - bent) / frames.max(1) as f32;
+                    let stretch = l.iter_mut().zip(r.iter_mut()).enumerate().take(hi).skip(start);
+                    for (i, (l, r)) in stretch {
+                        while let Some(h) = mine.next_if(|h| h.at <= clock + i as u64) {
+                            if let Some(shift) = h.shift {
+                                v.hand_over(ch, shift);
+                            }
+                            if let Some((to, glide_frames)) = h.glide {
+                                v.glide(v.delay, to - f32::from(v.key), glide_frames);
+                            }
+                        }
+                        // (Standing still, `glide` is 0 and this is `from` to the bit.)
+                        let (a, b) = v.next_at((from + glide * i as f32) * (bent + bend_glide * i as f32))?;
+                        *l += a * gain * pl;
+                        *r += b * gain * pr;
+                    }
+                    Some(())
+                };
+                let sounding = sound().is_some();
+                if start < hi {
+                    v.played_to(hi);
+                }
+                if !sounding {
+                    let_go(struck, v);
+                    v.reclaim(spare);
+                    unvoice(gates, v);
+                }
+                sounding
+            });
+            if lo >= frames {
+                break;
+            }
+            lo = hi;
+        }
+        // The Envelope Controllers follow the block's notes as they were played, cut off where a
+        // note started in the middle of it cut them off. (What they make of them drives their links
+        // from the next block on.)
+        self.envelopes(channels, mixer, frames);
+        for v in &mut self.voices {
+            v.next_block(frames);
+        }
+        self.handoffs.drain(..due);
+        self.elapsed += frames as u64;
+        self.horizon = 0;
+        for bend in &mut self.bends {
+            bend[0] = bend[1];
+        }
+        self.play_hosted(channels, frames, inserts, tempo);
+        // What is played straight into a track waits for what reaches it late over the sends.
+        for (hold, buf) in self.pdc.direct.iter_mut().zip(self.mix.bufs.iter_mut()) {
+            hold.delay(buf);
+        }
+        // The monitored input joins its track here, not held back: it is late enough as it is.
+        if let Some(buf) = self.monitor.track.and_then(|track| self.mix.bufs.get_mut(if track < inserts { track } else { 0 })) {
+            self.monitor.mix(buf, self.sample_rate);
+        }
+
+        self.fx.resize_with(inserts, FxChain::default);
+        let (impulses, hosts, sent, transports) = (&*self.impulses, &*self.hosts, &self.sent, &self.transports[..]);
+        let mut unstaged = 0;
+        let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
+            let Some(ins) = mixer.get(index) else { return };
+            let [l, r] = buf;
+            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+            if ins.width != 1.0 {
+                let w = ins.width.clamp(0.0, 2.0);
+                for (a, b) in l.iter_mut().zip(r.iter_mut()) {
+                    let (mid, side) = ((*a + *b) * 0.5, (*a - *b) * 0.5 * w);
+                    (*a, *b) = (mid + side, mid - side);
+                }
+            }
+            let (pl, pr) = pan_gains(ins.pan);
+            let audible = if project.insert_audible(index) { ins.volume.clamp(0.0, 4.0) } else { 0.0 };
+            let gain = if ins.invert { -audible } else { audible };
+            *peak = [0.0; 2];
+            for (s, g, p) in [(l, gain * pl, 0), (r, gain * pr, 1)] {
+                for x in s.iter_mut() {
+                    *x = if x.is_finite() { *x * g } else { 0.0 };
+                    peak[p] = peak[p].max(x.abs());
+                }
+            }
+        };
+        // An insert renders after everything that sends to it (a topological order).
+        // (Each with its place among the track's sends, which names its delay.)
+        let sends = |i: usize| {
+            let listed = mixer.get(i).into_iter().flat_map(|ins| ins.sends.iter().enumerate());
+            listed.filter(move |(_, s)| s.to != i && s.to > 0 && s.to < inserts && s.level > 0.0)
+        };
+        let Scratch { bufs, keys, order, waiting, .. } = &mut self.mix;
+        waiting.clear();
+        waiting.resize(inserts, 0);
+        for (_, s) in (1..inserts).flat_map(sends) {
+            if let Some(n) = waiting.get_mut(s.to) {
+                *n = n.saturating_add(1).min(ROUTED - 1);
+            }
+        }
+        order.clear();
+        for (i, n) in waiting.iter_mut().enumerate().skip(1).filter(|(_, n)| **n == 0) {
+            *n = ROUTED;
+            order.push(i);
+        }
+        let (mut at, mut stuck) = (0, 1);
+        loop {
+            let Some(&i) = order.get(at) else {
+                // What is left sits in or behind a feedback loop (only a hand-edited file has one):
+                // start with its lowest insert; the sends that would close the loop are dropped below.
+                let Some(i) = (stuck..inserts).find(|&i| waiting.get(i).is_some_and(|n| *n != ROUTED)) else { break };
+                stuck = i + 1;
+                if let Some(n) = waiting.get_mut(i) {
+                    *n = ROUTED;
+                }
+                order.push(i);
+                continue;
+            };
+            at += 1;
+            if let (Some(buf), Some(key), Some(fx), Some(peak)) = (bufs.get_mut(i), keys.get(i), self.fx.get_mut(i), self.peaks.get_mut(i)) {
+                strip(i, buf, key, fx, peak);
+            }
+            for (place, s) in sends(i) {
+                let Some(n) = waiting.get_mut(s.to).filter(|n| **n != ROUTED) else { continue };
+                let hold = self.pdc.send(i, place);
+                match (s.sidechain, bufs.get(i), keys.get_mut(s.to)) {
+                    (true, Some(src), Some(key)) => add_scaled(key, src, s.level.min(1.0), hold),
+                    _ => mix_into(bufs, i, s.to, s.level.min(1.0), hold),
+                }
+                *n = n.saturating_sub(1);
+                if *n == 0 {
+                    *n = ROUTED;
+                    order.push(s.to);
+                }
+            }
+            if mixer.get(i).is_some_and(|ins| ins.to_master) {
+                mix_into(bufs, i, 0, 1.0, self.pdc.master.get_mut(i).and_then(Hold::on));
+            }
+        }
+        let Some(master) = bufs.first_mut() else { return unstaged };
+        // Nothing sends to the master's sidechain bus: its key is silence.
+        if let (Some(key), Some(fx), Some(peak)) = (keys.first(), self.fx.get_mut(0), self.peaks.get_mut(0)) {
+            strip(0, master, key, fx, peak);
+        }
+        // Grows only as the mixer does (as `peaks` does above).
+        self.held.resize(self.peaks.len(), [0.0; 2]);
+        for (held, peak) in self.held.iter_mut().zip(&self.peaks) {
+            *held = [held[0].max(peak[0]), held[1].max(peak[1])];
+        }
+        // The last word on what reaches the output: inside full scale, and silence for what is no number.
+        let safe = |sample: &f32| if sample.is_finite() { sample.clamp(-1.0, 1.0) } else { 0.0 };
+        let mut write_output = |l: &[f32], r: &[f32]| {
+            for ((o, l), r) in out.as_chunks_mut::<2>().0.iter_mut().zip(l.iter()).zip(r.iter()) {
+                (o[0], o[1]) = (safe(l), safe(r));
+            }
+        };
+        if let Some(insert) = self.output_insert {
+            if let Some([l, r]) = bufs.get(insert) {
+                write_output(l, r);
+            } else {
+                out.fill(0.0);
+            }
+            return unstaged;
+        }
+        let [l, r] = master;
+        // The metronome goes straight to the output: it is never part of the mix or its meters.
+        let dt = 1.0 / self.sample_rate;
+        self.clicks.retain_mut(|(delay, t, hz)| {
+            let start = (*delay).min(frames);
+            *delay -= start;
+            for (l, r) in l.iter_mut().zip(r.iter_mut()).skip(start) {
+                let s = (*t * *hz * std::f32::consts::TAU).sin() * (-*t * 90.0).exp() * 0.35;
+                *l += s;
+                *r += s;
+                *t += dt;
+            }
+            *t < 0.08
+        });
+        // So does a browser preview.
+        let step = 1.0 / f64::from(self.sample_rate);
+        if let Some((audio, at)) = self.preview.as_mut().filter(|preview| unplayed(preview)) {
+            let step = f64::from(audio.sample_rate) * step;
+            for (l, r) in l.iter_mut().zip(r.iter_mut()) {
+                if *at >= 0.0 {
+                    let (a, b) = audio.frame_at(*at);
+                    *l += a * 0.8;
+                    *r += b * 0.8;
+                }
+                *at += step;
+            }
+        }
+        self.scope.clear();
+        self.scope.extend(l.iter().zip(r.iter()).step_by((frames / SCOPE).max(1)).take(SCOPE).map(|(a, b)| (a + b) * 0.5));
+        write_output(l, r);
+        unstaged
+    }
+}
+
+/// The most frames an offline render makes (some 100 minutes at 44.1 kHz; 12 on the web, whose
+/// memory is 32 bits): what bounds its memory and its time, whatever the length of the song comes
+/// to. Callers refuse a longer range first.
+pub const MAX_RENDER_FRAMES: usize = if cfg!(target_pointer_width = "64") { 1 << 28 } else { 1 << 25 };
+
+/// Ends the gate of `v`'s note where another note cuts `v` off (a mono or polyphony limit, a cut
+/// or choke group, a closed hat): the Envelope Controllers let go of a note as it stops sounding.
+fn cut_gate(gates: &mut [Gate], v: &Voice) {
+    if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.cut = g.cut.min(v.cut_at().max(g.on));
+    }
+}
+
+/// `v` has ended: no voice plays its note's gate any more ([`Renderer::keep_gate`]).
+fn unvoice(gates: &mut [Gate], v: &Voice) {
+    if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.voiced = false;
+    }
+}
+
+/// Gives the gate of `v`'s note to `v`: a voice plays it ([`Renderer::keep_gate`]), and it ends
+/// where `v` is already cut off ([`cut_gate`]).
+fn voice_gate(gates: &mut [Gate], v: &Voice) {
+    if let Some(g) = gates.iter_mut().find(|g| !g.hosted && v.cue != 0 && g.seq == v.cue) {
+        g.voiced = true;
+        g.cut = g.cut.min(v.cut_at().max(g.on));
+    }
+}
+
+/// Whether one of `gates` of a channel `ours` takes is held at block frame `at`, and the next
+/// frame where that may change.
+fn held_at(gates: &[Gate], ours: impl Fn(&Gate) -> bool, at: usize) -> (bool, usize) {
+    let now = at as f64;
+    let (mut held, mut next) = (false, f64::INFINITY);
+    for g in gates.iter().filter(|g| ours(g)) {
+        held |= g.on <= now && now < g.end();
+        next = [g.on, g.end()].into_iter().filter(|edge| *edge > now).fold(next, f64::min);
+    }
+    // (Infinite, it is past every block.)
+    (held, next.ceil() as usize)
+}
+
+/// The bit of marker place `i` in [`Renderer::jumped`]; none past the 128th.
+fn bit(i: usize) -> u128 {
+    u32::try_from(i).ok().and_then(|i| 1u128.checked_shl(i)).unwrap_or(0)
+}
+
+/// Renders a pattern or the whole song once, plus the effect tail (until silence, at most
+/// `max_tail_secs`).
+pub fn render_offline(project: Arc<Project>, bank: Arc<SampleBank>, sample_rate: u32, mode: PlayMode, max_tail_secs: f32) -> AudioBuffer {
+    Offline::whole(project, bank, sample_rate, mode, max_tail_secs).run().0
+}
+
+/// Renders `span` of the song (start and end tick) or, with `None`, the pattern or whole song of
+/// `mode` once, then the effect tail as [`render_offline`] does. Returns the audio and how many
+/// of its frames are the span itself, so the tail can be cut off or folded back into the start.
+pub fn render_span(
+    project: Arc<Project>,
+    bank: Arc<SampleBank>,
+    sample_rate: u32,
+    mode: PlayMode,
+    span: Option<(Tick, Tick)>,
+    max_tail_secs: f32,
+) -> (AudioBuffer, usize) {
+    Offline::span(project, bank, sample_rate, mode, span, max_tail_secs).run()
+}
+
+/// [`Renderer::metre`], of its parts.
+fn metre(bars: &Bars, mode: PlayMode, pos: f64) -> Section {
+    if mode == PlayMode::Song { *bars.at(pos as Tick) } else { bars.base }
+}
+
+/// Where the song is at tick `pos`, `secs` seconds and `samples` frames from its start, in the
+/// section `metre` of the time signature, at `tempo`, as a hosted plugin is told it ([`hosted::Transport`]).
+fn host_transport(pos: f64, metre: &Section, tempo: f32, playing: bool, (secs, samples): (f64, i64)) -> hosted::Transport {
+    let pos = if pos.is_finite() { pos.max(0.0) } else { 0.0 };
+    let (from, len) = (f64::from(metre.tick), f64::from(metre.len.max(1)));
+    let bars = ((pos - from) / len).floor().max(0.0);
+    let ppq = f64::from(PPQ);
+    let quarters = pos / ppq;
+    let tempo = f64::from(sane_tempo(tempo));
+    hosted::Transport {
+        playing,
+        tempo,
+        beats: metre.beats,
+        unit: metre.unit,
+        quarters,
+        bar_start: (from + bars * len) / ppq,
+        bar: metre.bar.saturating_add(bars as u32),
+        seconds: if secs.is_finite() { secs.max(0.0) } else { 0.0 },
+        samples: samples.max(0),
+        cycle: None,
+    }
+}
+
+/// Length of `ticks` in seconds at the project tempo (the stored one: see [`song_secs`] for where
+/// a tick of the song falls in time).
+pub fn ticks_to_secs(project: &Project, ticks: Tick) -> f64 {
+    f64::from(ticks) * 60.0 / (f64::from(project.tempo.max(1.0)) * f64::from(PPQ))
+}
+
+/// A tempo in a range that playback survives.
+pub(crate) fn sane_tempo(tempo: f32) -> f32 {
+    if tempo.is_finite() { tempo.clamp(10.0, 999.0) } else { 130.0 }
+}
+
+/// Whether auditioned audio has frames left to play. Played out, it is kept until the next
+/// [`Renderer::preview`], so that the callback never frees it.
+fn unplayed((audio, at): &(Arc<AudioBuffer>, f64)) -> bool {
+    *at < audio.frames() as f64
+}
+
+/// A sample rate in the range the engine is made for.
+pub(crate) fn sane_rate(rate: f32) -> f32 {
+    if rate.is_finite() { rate.clamp(8000.0, 384_000.0) } else { 48_000.0 }
+}
+
+/// The tempo at song position `pos`: the stored one unless a tempo clip plays there.
+fn tempo_at(project: &Project, pos: f64) -> f32 {
+    // (Only tempo curves are read: the others, however many points they have, cost nothing here.)
+    let automated = automation_of(project, pos, |target| *target == Target::Tempo).last();
+    sane_tempo(automated.map_or(project.tempo, |(_, value)| Target::tempo(value)))
+}
+
+/// The automation playing at song position `pos`: each target with its curve's value there.
+fn automation_at(project: &Project, pos: f64) -> impl Iterator<Item = (&Target, f32)> {
+    automation_of(project, pos, |_| true)
+}
+
+/// [`automation_at`], of the targets `of` takes (the others' curves are not read).
+fn automation_of(project: &Project, pos: f64, of: impl Fn(&Target) -> bool) -> impl Iterator<Item = (&Target, f32)> {
+    project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)).filter_map(move |clip| {
+        let ClipSource::Automation { index } = clip.source else { return None };
+        let (start, end) = (f64::from(clip.start), f64::from(clip.end()));
+        let auto = project.automation.get(index).filter(|auto| pos >= start && pos < end && of(&auto.target))?;
+        Some((&auto.target, auto.value_at(pos - start + f64::from(clip.offset), project.tempo)?))
+    })
+}
+
+/// The most steps a bent tempo curve is cut into for [`song_secs`] (some 250 bars).
+const MAX_TEMPO_STEPS: usize = 4096;
+
+/// Seconds from the start of the song to `tick` in song mode: the project tempo, and under a
+/// tempo automation clip the tempo of its curve.
+pub fn song_secs(project: &Project, tick: f64) -> f64 {
+    // Only the stretches up to `tick` are worked out.
+    let mut edges = tempo_edges(project);
+    edges.push(tick.max(0.0));
+    edges.retain(|e| (0.0..=tick).contains(e));
+    edges.sort_by(f64::total_cmp);
+    edges.windows(2).map(|w| span_time(project, w[0], w[1])).sum::<f64>() * 60.0 / f64::from(PPQ)
+}
+
+/// The ticks between which the tempo of `project` is a straight line: the start of the song, and
+/// where tempo clips start and end and where their curves bend. Unsorted.
+fn tempo_edges(project: &Project) -> Vec<f64> {
+    let mut edges = vec![0.0];
+    // (Only tempo clips bend time: other automation, however dense, adds no edges.)
+    for clip in &project.clips {
+        let ClipSource::Automation { index } = clip.source else { continue };
+        let Some(auto) = project.automation.get(index).filter(|auto| auto.target == Target::Tempo) else { continue };
+        let (start, offset) = (f64::from(clip.start), f64::from(clip.offset));
+        edges.extend([start, f64::from(clip.end())]);
+        edges.extend(auto.points.iter().map(|pt| start + f64::from(pt.tick) - offset));
+        // A tempo curve that bends between its points (a shape, an LFO) is cut into steps, each close to a straight line.
+        if !auto.straight() {
+            edges.extend((clip.start..clip.end()).step_by(STEP as usize).take(MAX_TEMPO_STEPS).map(f64::from));
+        }
+    }
+    edges
+}
+
+/// Where the tempo of a song bends, each tick with the seconds from the start of the song to it:
+/// between two of them the tempo is a straight line, so the time of any tick is read off the one
+/// before it ([`TempoMap::secs`]) without allocating. Made off the audio thread, with the project
+/// it is the map of ([`realtime::Basis::stage`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TempoMap(Vec<(f64, f64)>);
+
+impl TempoMap {
+    pub(crate) fn of(project: &Project) -> TempoMap {
+        let mut edges = tempo_edges(project);
+        edges.retain(|e| e.is_finite() && *e >= 0.0);
+        edges.sort_by(f64::total_cmp);
+        edges.dedup();
+        let mut secs = 0.0;
+        let knots = edges
+            .windows(2)
+            .map(|w| {
+                secs += span_time(project, w[0], w[1]) * 60.0 / f64::from(PPQ);
+                (w[1], secs)
+            })
+            .collect();
+        TempoMap(knots)
+    }
+
+    /// Whether the map of `was` is that of `now` too: both have the same stored tempo and the same
+    /// tempo clips where it counts: placed, trimmed and muted alike, on tracks muted alike, with
+    /// the same curves. (A clip's name, colour or group, and the rest of a project, however large,
+    /// are not compared.)
+    pub(crate) fn fits(was: &Project, now: &Project) -> bool {
+        type Timing<'a> = ((Tick, Tick, Tick, bool), Option<bool>, &'a [loopcraft_project::AutoPoint], &'a loopcraft_project::Lfo);
+        fn tempo_clips(p: &Project) -> impl Iterator<Item = Timing<'_>> {
+            p.clips.iter().filter_map(move |clip| {
+                let ClipSource::Automation { index } = clip.source else { return None };
+                let auto = p.automation.get(index).filter(|auto| auto.target == Target::Tempo)?;
+                let placed = (clip.start, clip.len, clip.offset, clip.muted);
+                Some((placed, p.tracks.get(clip.track).map(|_| !p.track_audible(clip.track)), auto.points.as_slice(), &auto.lfo))
+            })
+        }
+        std::ptr::eq(was, now) || (was.tempo.to_bits() == now.tempo.to_bits() && tempo_clips(was).eq(tempo_clips(now)))
+    }
+
+    /// Seconds from the start of the song to `tick` of `project` (the one it is the map of).
+    pub(crate) fn secs(&self, project: &Project, tick: f64) -> f64 {
+        let tick = if tick.is_finite() { tick.max(0.0) } else { 0.0 };
+        let before = self.0.partition_point(|(at, _)| *at <= tick);
+        let (at, secs) = before.checked_sub(1).and_then(|i| self.0.get(i)).copied().unwrap_or((0.0, 0.0));
+        secs + span_time(project, at, tick) * 60.0 / f64::from(PPQ)
+    }
+}
+
+/// The time the song takes from tick `a` to tick `b` where the tempo is a straight line between
+/// them, in minutes times [`PPQ`].
+fn span_time(project: &Project, a: f64, b: f64) -> f64 {
+    // The tempo at the far end read off the line, not at `b` itself: a clip may end there.
+    let from = f64::from(tempo_at(project, a));
+    let to = (2.0 * f64::from(tempo_at(project, (a + b) / 2.0)) - from).max(1.0);
+    // Time is the integral of 1 / tempo: a logarithm along a ramp.
+    (b - a) * if (to - from).abs() < 1e-9 { 1.0 / from } else { (to / from).ln() / (to - from) }
+}
+
+/// A fingerprint of rendered audio (FNV-1a over the bits of every sample): equal exactly when the
+/// audio is the same bit for bit, which is how tests pin a render across a change to the engine.
+pub fn fingerprint(audio: &AudioBuffer) -> u64 {
+    audio.channels.iter().flatten().fold(0xcbf2_9ce4_8422_2325, |hash, s| (hash ^ u64::from(s.to_bits())).wrapping_mul(0x0100_0000_01b3))
+}
+
+pub(crate) fn key_ratio(semitones: f32) -> f32 {
+    note_hz(69.0 + semitones) / 440.0
+}
+
+pub(crate) fn cutoff_hz(norm: f32) -> f32 {
+    20.0 * 1000f32.powf(norm.clamp(0.0, 1.0))
+}
+
+#[cfg(test)]
+mod bench;
+#[cfg(test)]
+mod tests;
+#[cfg(test)]
+mod tests_automation;
+#[cfg(test)]
+mod tests_batch3;
+#[cfg(test)]
+mod tests_channel;
+#[cfg(test)]
+mod tests_clipprops;
+#[cfg(test)]
+mod tests_clips2;
+#[cfg(test)]
+mod tests_exact;
+#[cfg(test)]
+mod tests_fixes;
+#[cfg(test)]
+mod tests_follow;
+#[cfg(test)]
+mod tests_fuzz;
+#[cfg(test)]
+mod tests_hosted;
+#[cfg(test)]
+mod tests_markers;
+#[cfg(test)]
+mod tests_master_pitch;
+#[cfg(test)]
+mod tests_monitor;
+#[cfg(test)]
+mod tests_more;
+#[cfg(test)]
+mod tests_note_filter;
+#[cfg(test)]
+mod tests_note_release;
+#[cfg(test)]
+mod tests_pads;
+#[cfg(test)]
+mod tests_pdc;
+#[cfg(test)]
+mod tests_perform;
+#[cfg(test)]
+mod tests_preroll;
+#[cfg(test)]
+mod tests_realtime;
+#[cfg(test)]
+mod tests_sampler2;
+#[cfg(test)]
+mod tests_signature;
+#[cfg(test)]
+mod tests_smart;
+#[cfg(test)]
+mod tests_stack;
+#[cfg(test)]
+mod tests_stretch2;
