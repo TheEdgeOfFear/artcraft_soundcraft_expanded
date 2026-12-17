@@ -90,7 +90,9 @@ pub use offline::{
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use routing::solo_mutes;
-use routing::{any_solo, insert_sidechain_bus, parse_plugin_midi_route, processing_order, structure_fingerprint, track_has_plugin_midi, track_has_sidechain};
+use routing::{
+    any_solo, insert_sidechain_bus, parse_plugin_midi_route, processing_order, structure_fingerprint, track_has_plugin_midi, track_has_sidechain,
+};
 #[cfg(not(target_arch = "wasm32"))]
 pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
 pub use stream::{
@@ -441,8 +443,7 @@ impl MixEngine {
                 self.plugin_midi.entry(target).or_insert_with(MidiBuffer::new);
             }
         }
-        self.plugin_midi
-            .retain(|target, _| s.tracks.iter().any(|t| parse_plugin_midi_route(&t.mixer.output) == Some(*target)));
+        self.plugin_midi.retain(|target, _| s.tracks.iter().any(|t| parse_plugin_midi_route(&t.mixer.output) == Some(*target)));
     }
 
     /// Re-syncs plugin instances and the routing order when the session's structure changed

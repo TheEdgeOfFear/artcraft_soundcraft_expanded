@@ -33,19 +33,11 @@ impl PreferencesValues {
     }
 
     pub fn get_usize(&self, key: &str, default: usize) -> usize {
-        self.0
-            .get(key)
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(default)
+        self.0.get(key).and_then(|s| s.split_whitespace().next()).and_then(|s| s.parse::<usize>().ok()).unwrap_or(default)
     }
 
     pub fn get_f32(&self, key: &str, default: f32) -> f32 {
-        self.0
-            .get(key)
-            .and_then(|s| s.split_whitespace().next())
-            .and_then(|s| s.replace('−', "-").parse::<f32>().ok())
-            .unwrap_or(default)
+        self.0.get(key).and_then(|s| s.split_whitespace().next()).and_then(|s| s.replace('−', "-").parse::<f32>().ok()).unwrap_or(default)
     }
 }
 
@@ -1376,6 +1368,10 @@ fn vst3_folders_ui(app: &mut SoundApp, ui: &mut egui::Ui) {
             soundcraft_vst3_host::set_extra_search_dirs(app.ui.vst3_paths.iter().map(std::path::PathBuf::from).collect());
             let _ = soundcraft_vst3_host::rescan_in_background();
         }
+        if ui.button(crate::localization::text("Open Plugin Portal (SWTDR34MZ)...")).clicked() {
+            app.studio_tools.show_utilities = true;
+            app.studio_tools.active_tab = crate::studio_tools::UtilityTab::PluginPortal;
+        }
     });
     ui.add_space(4.0);
     match soundcraft_vst3_host::scan_in_background() {
@@ -1421,7 +1417,7 @@ fn section_ui(
 ) {
     section_frame(ui, section, search, |ui| {
         for (index, control) in section.controls.iter().copied().enumerate() {
-            control_ui(ui, page, section.title, index, control, search, draft, actions);
+            control_ui(ui, (page, section.title, index), control, search, draft, actions);
         }
     });
 }
@@ -1460,10 +1456,10 @@ fn section_ui_columns(
         let split_at = split_at.min(section.controls.len());
         ui.columns(2, |columns| {
             for (index, control) in section.controls[..split_at].iter().copied().enumerate() {
-                control_ui(&mut columns[0], page, section.title, index, control, search, draft, actions);
+                control_ui(&mut columns[0], (page, section.title, index), control, search, draft, actions);
             }
             for (offset, control) in section.controls[split_at..].iter().copied().enumerate() {
-                control_ui(&mut columns[1], page, section.title, split_at + offset, control, search, draft, actions);
+                control_ui(&mut columns[1], (page, section.title, split_at + offset), control, search, draft, actions);
             }
         });
     });
@@ -1472,14 +1468,13 @@ fn section_ui_columns(
 /// Draws a live preference control bound to `draft`.
 fn control_ui(
     ui: &mut egui::Ui,
-    page: PreferencesPage,
-    section: &str,
-    index: usize,
+    slot: (PreferencesPage, &str, usize),
     control: Control,
     search: &str,
     draft: &mut PreferencesDraft,
     actions: &mut Vec<PrefButtonAction>,
 ) {
+    let (page, section, index) = slot;
     let t = Tokens::current();
     let hit = text_matches(&control.search_text(), search);
     let label = |text: &'static str| {
@@ -1528,13 +1523,11 @@ fn control_ui(
             }
         }
         Control::Choice("Language", _) => {
-            egui::ComboBox::new(id, label("Language"))
-                .selected_text(crate::localization::text(draft.language.native_name()))
-                .show_ui(ui, |ui| {
-                    for lang in crate::localization::Language::ALL {
-                        ui.selectable_value(&mut draft.language, lang, crate::localization::text(lang.native_name()));
-                    }
-                });
+            egui::ComboBox::new(id, label("Language")).selected_text(crate::localization::text(draft.language.native_name())).show_ui(ui, |ui| {
+                for lang in crate::localization::Language::ALL {
+                    ui.selectable_value(&mut draft.language, lang, crate::localization::text(lang.native_name()));
+                }
+            });
         }
         Control::Choice(text, default) => {
             let key = pref_key(page, section, text);
@@ -1588,7 +1581,8 @@ fn control_ui(
             } else {
                 crate::localization::text(text).to_string()
             };
-            let mut resp = ui.button(if !search.is_empty() && hit { RichText::new(button_text).color(t.meter_yellow) } else { RichText::new(button_text) });
+            let mut resp =
+                ui.button(if !search.is_empty() && hit { RichText::new(button_text).color(t.meter_yellow) } else { RichText::new(button_text) });
             if is_loc {
                 let loc = draft.values.get_str(&key, "Default");
                 resp = resp.on_hover_text(loc);
@@ -1596,9 +1590,9 @@ fn control_ui(
             if resp.clicked() {
                 match text {
                     "Reset “Don’t Show This Again” Settings" => actions.push(PrefButtonAction::ResetWarnings),
-                    "Change Documentation and Settings Location"
-                    | "Change Project Media Cache Location"
-                    | "Change Sound Libraries Location" => actions.push(PrefButtonAction::PickLocation(key)),
+                    "Change Documentation and Settings Location" | "Change Project Media Cache Location" | "Change Sound Libraries Location" => {
+                        actions.push(PrefButtonAction::PickLocation(key))
+                    }
                     "Save Logs" => actions.push(PrefButtonAction::SaveLogs),
                     "Reset Logging" => actions.push(PrefButtonAction::ResetLogging),
                     "Default Fade In" | "Default Fade Out" | "Default Crossfade" | "Default Sliced-Loop Fade" => {

@@ -108,15 +108,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             insert_params
         ),
-        cmd!(
-            "mix.insert_move",
-            "Move Insert",
-            [],
-            None,
-            "{track?, from, to, to_track?, copy?: false}",
-            has_selection,
-            insert_move
-        ),
+        cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to, to_track?, copy?: false}", has_selection, insert_move),
         cmd!(
             "mix.send",
             "Assign Send",
@@ -136,15 +128,7 @@ pub fn specs() -> Vec<CommandSpec> {
             Ok(json!({}))
         }),
         cmd!("mix.send_level", "Send Level", [], None, "{track?, slot, db?, pan?, mute?, pre_fader?}", has_selection, send_level),
-        cmd!(
-            "mix.send_move",
-            "Move Send",
-            [],
-            None,
-            "{track?, from, to, to_track?, copy?: false}",
-            has_selection,
-            send_move
-        ),
+        cmd!("mix.send_move", "Move Send", [], None, "{track?, from, to, to_track?, copy?: false}", has_selection, send_move),
         cmd!("mix.new_bus", "New Bus", [], None, "{name, format?: stereo}", always, |e, p| {
             let name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad("mix.new_bus", "`name` required"))?.to_string();
             let fmt = str_param(p, "format").and_then(soundcraft_model::ChannelFormat::from_id).unwrap_or(soundcraft_model::ChannelFormat::Stereo);

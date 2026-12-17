@@ -29,11 +29,9 @@ pub(crate) fn parse_plugin_midi_route(route: &Route) -> Option<(TrackId, usize)>
 
 /// True when any live MIDI/instrument track routes MIDI directly into an insert plugin on `t`.
 pub(crate) fn track_has_plugin_midi(s: &Session, t: &Track) -> bool {
-    s.tracks.iter().any(|src| {
-        !src.inactive
-            && src.id != t.id
-            && parse_plugin_midi_route(&src.mixer.output).is_some_and(|(target_id, _)| target_id == t.id)
-    })
+    s.tracks
+        .iter()
+        .any(|src| !src.inactive && src.id != t.id && parse_plugin_midi_route(&src.mixer.output).is_some_and(|(target_id, _)| target_id == t.id))
 }
 
 /// True when any active insert on `t` reads an external sidechain bus.
@@ -84,8 +82,7 @@ pub(crate) fn structure_fingerprint(s: &Session) -> usize {
 pub(crate) fn processing_order(s: &Session) -> Vec<usize> {
     let mut order: Vec<usize> = (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| t.kind == TrackKind::Midi)).collect();
     order.extend(
-        (0..s.tracks.len())
-            .filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Midi | TrackKind::Aux | TrackKind::Folder))),
+        (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| !matches!(t.kind, TrackKind::Midi | TrackKind::Aux | TrackKind::Folder))),
     );
     let mut auxes: Vec<usize> =
         (0..s.tracks.len()).filter(|&i| s.tracks.get(i).is_some_and(|t| matches!(t.kind, TrackKind::Aux | TrackKind::Folder))).collect();

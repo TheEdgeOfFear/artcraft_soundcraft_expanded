@@ -21,6 +21,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
     ("window.mix_separate", "Mix in Separate Window", "", Some("Cmd+Shift+=")),
     ("window.studio_utilities", "Studio Utilities", "Window > Studio Utilities", None),
+    ("window.rack", "Rack & Beat Workstation", "Window > Rack & Beat Workstation", Some("Cmd+Shift+R")),
+    ("window.plugin_portal", "Plugin Portal (SWTDR34MZ)", "Window > Plugin Portal", None),
     ("window.batch_bounce", "Batch Stem Bounce…", "Window > Batch Stem Bounce…", None),
     ("window.transport", "Transport", "Window > Transport", Some("Cmd+1")),
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
@@ -384,11 +386,27 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                 if ui
                     .small_button(crate::localization::text("Studio Tools"))
                     .on_hover_text(crate::localization::text(
-                        "Track Manager, FX Chains, Sample Browser, Lyrics/Speech, Signal Probe, Binaural & Stem Separator",
+                        "Guitar & Metal Rig, Plugin Portal, Track Manager, FX Chains, Sample Browser, Lyrics/Speech, Signal Probe & Stem Separator",
                     ))
                     .clicked()
                 {
                     let _ = run_ui_command(app, "window.studio_utilities", &json!({}));
+                }
+                if ui
+                    .small_button(crate::localization::text("Rack & Beats"))
+                    .on_hover_text(crate::localization::text(
+                        "Open Modular Rack & Beat Workstation (Device Rack, 32 Macros, Step Sequencer, 16-Pad Drum Rack, Patchbay & Clip Launcher)",
+                    ))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.rack", &json!({}));
+                }
+                if ui
+                    .small_button(crate::localization::text("Plugin Portal"))
+                    .on_hover_text(crate::localization::text("One-click install, update, and remove free SWTDR34MZ VST3/CLAP plugins"))
+                    .clicked()
+                {
+                    let _ = run_ui_command(app, "window.plugin_portal", &json!({}));
                 }
                 if ui
                     .small_button(crate::localization::text("Batch Bounce"))
@@ -397,8 +415,7 @@ pub fn menu_bar(app: &mut SoundApp, ui: &mut egui::Ui) {
                 {
                     let _ = run_ui_command(app, "window.batch_bounce", &json!({}));
                 }
-                let undock_label =
-                    if app.ui.mix_separate { crate::localization::text("Dock Mix") } else { crate::localization::text("Undock Mix") };
+                let undock_label = if app.ui.mix_separate { crate::localization::text("Dock Mix") } else { crate::localization::text("Undock Mix") };
                 if ui
                     .small_button(undock_label)
                     .on_hover_text(crate::localization::text("Open Mix in its own window for a second monitor (Ctrl+Shift+=)"))
@@ -830,6 +847,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             v
         }
         "window.studio_utilities" => toggle(&mut app.studio_tools.show_utilities),
+        "window.rack" => toggle(&mut app.rack.open),
+        "window.plugin_portal" => {
+            app.studio_tools.show_utilities = true;
+            app.studio_tools.active_tab = crate::studio_tools::UtilityTab::PluginPortal;
+            json!({"open": true, "tab": "plugin_portal"})
+        }
         "window.batch_bounce" => toggle(&mut app.studio_tools.show_batch_bounce),
         "window.edit" => {
             app.ui.window = MainWindow::Edit;

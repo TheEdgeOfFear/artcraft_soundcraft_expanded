@@ -37,8 +37,10 @@ pub mod mix_window;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_portal;
 pub mod plugin_windows;
 pub mod preferences;
+pub mod rack;
 pub mod shortcuts;
 pub mod studio_tools;
 pub mod theme;
@@ -638,6 +640,8 @@ pub struct SoundApp {
     pub control_surface: control_surface::ControlSurfaceState,
     /// Studio Utilities Hub & Batch Stem Bounce Queue state.
     pub studio_tools: studio_tools::StudioToolsState,
+    /// Modular Rack & Beat Workstation (Device Rack, 32 Macros, Step Sequencer, 16-Pad Drum Rack, Patchbay, Clip Launcher).
+    pub rack: rack::RackWorkstationState,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]

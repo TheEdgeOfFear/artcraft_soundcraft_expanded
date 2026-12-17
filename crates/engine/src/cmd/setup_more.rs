@@ -509,12 +509,7 @@ fn ara_analyze(e: &mut Engine, p: &Value, by_track: bool) -> Result<Value> {
     let id = if by_track { "track.ara_analyze" } else { "clip.ara_analyze" };
     let clip_ids = if by_track {
         let tracks = if p.get("tracks").is_some() || p.get("track").is_some() { tracks_param(e, id, p)? } else { e.target_tracks() };
-        e.session()
-            .tracks
-            .iter()
-            .filter(|t| tracks.contains(&t.id))
-            .flat_map(|t| t.clips().iter().map(|c| c.id))
-            .collect()
+        e.session().tracks.iter().filter(|t| tracks.contains(&t.id)).flat_map(|t| t.clips().iter().map(|c| c.id)).collect()
     } else {
         super::clip_ids_param(e, p)
     };

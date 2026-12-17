@@ -47,6 +47,9 @@ craft-update = { workspace = true }
 # connection file) and the Agents page of Preferences.
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
+# Open-Source Plugin Portal (live catalog fetch + safe zip extraction for VST3/CLAP plugins).
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }

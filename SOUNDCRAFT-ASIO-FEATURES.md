@@ -1,9 +1,27 @@
-# SoundCraft ASIO Edition — Features Added Above Standard SoundCraft
+# SoundCraft ASIO Edition (V1.2) — Features Added Above Standard SoundCraft
 
 **Base Version:** SoundCraft v0.21.0 (pure-Rust open-source DAW, upstream `storytold/soundcraft`)  
+**Edition Release:** V1.2 (built on `TheEdgeOfFear/artcraft_soundcraft_expanded` v1.1 + Built-in Open-Source Plugin Portal)  
 **Target Platform:** Windows x86_64 (native Steinberg ASIO enabled via `--features asio`)
 
-This document summarizes every feature, DSP plugin, hardware integration, workflow improvement, and engine enhancement implemented in **SoundCraft ASIO Edition** above standard upstream SoundCraft.
+This document summarizes every feature, DSP plugin, hardware integration, workflow improvement, and engine enhancement implemented in **SoundCraft ASIO Edition V1.2** above standard upstream SoundCraft.
+
+---
+
+## 0. Built-in Open-Source Plugin Portal & Modular Rack & Beat Workstation (New in V1.2)
+
+- **Modular Rack & Beat Workstation (`crates/ui-egui/src/rack/`, `crates/engine/src/cmd/rack.rs`, `crates/dsp/src/plugins/drum_rack.rs`, `crates/dsp/src/plugins/rack_mod.rs`)**:
+  - Accessible via the top bar (**Rack & Beats**), **Window > Rack & Beat Workstation**, or `Ctrl+Shift+R`. Works seamlessly with built-in DSP, hosted VST3, hosted CLAP, and plugins installed from the Open-Source Plugin Portal.
+  - **Phase 1 — Device Rack, 32 Macro Controls & `.scrack.json` Presets**: Horizontal tactile rack strip (Instrument + Insert slots A..J) with bypass, native VST3/CLAP GUI launch, quick inline sliders, reorder/copy/remove, **32 Macros** (Bank A 1–16 / Bank B 17–32, Dial or Switch mode, click-to-map onto any stock/VST3/CLAP parameter), inline `+ Add Device` drawer (Stock DSP / Installed VST3 & CLAP / 1-click Portal Install), starter rack templates, and portable `.scrack.json` preset save/load (`rack.save_preset`, `rack.load_preset`).
+  - **Phase 2 — Polyrhythmic Step Sequencer, 16-Pad Hybrid Drum Rack & MIDI Generators**: New pure-Rust `drum_rack` instrument plugin (16 velocity-sensitive pads on MIDI notes 36–51, per-pad `.wav`/`.flac` sample loading or synthesized drum core, level/pan/tune/decay/filter/drive, choke groups 1–4, live hit flash), multi-lane polyrhythmic Step Sequencer (per-lane length/rate/direction/Euclidean fill, per-step velocity, probability/chance, ratchets 1x–4x, micro-timing, gate, pitch offset, swing), live virtual MIDI playback, **MIDI Generators & Transformations** (`rack.midi_generate`: Euclidean, Arp, Chords, Bassline, Scale Snap, Humanize, Reverse, Double/Half Time), and 1-click **Commit Pattern to Timeline** (`rack.commit_pattern`).
+  - **Phase 3 — Parallel Chains, Rack Modulators & Rear-Panel Patchbay**: 1-click Parallel FX Split (`Dry / Crush / Space`) and Layered Instrument Racks (`rack.create_parallel_chains`) with chain mixer and key-zone splits; 4 real-time **Rack Modulators** (Sine/Tri/Saw/Square/S&H LFO, Envelope Follower, 8-Step Modulator) targeting any stock/VST3/CLAP parameter; plus a visual **Rear-Panel Patchbay** with color-coded virtual cables (Audio, MIDI, Sidechain, Modulation) and inline sidechain patching. Also adds built-in `rack_utility` (automatable gain staging + Mid/Side width + mono bass + LFO tremolo) and `transient_shaper` (dual-envelope Attack/Sustain shaper + Soft/Hard Clipper).
+  - **Phase 4 — Quantized Clip & Scene Launcher Grid + Retrospective MIDI Capture**: Tracks x 8 Scenes looping clip matrix with Launch Quantization (`Free`, `1/4`, `1/2`, `1 Bar`, `2 Bars`), per-slot Follow Actions (`Loop`, `Next`, `Prev`, `Random`, `Stop`), live **Record Performance to Arrangement** (`rack.commit_scene_recording`), and always-on lock-free **Retrospective MIDI Capture** (`MidiFeed::snapshot_retrospective` + `rack.capture_retrospective`) that recovers recent playing even when Record was not armed.
+
+- **Native One-Click Open-Source Plugin Manager (`plugin_portal.rs`)**:
+  - Integrated directly inside SoundCraft with dedicated entry points in the top bar (**Plugin Portal** button), **Studio Tools > Plugin Portal (SWTDR34MZ)**, the Mixer Insert and Instrument menus (**Get Free Plugins (Plugin Portal)...**), **Window > Plugin Portal** (`window.plugin_portal`), and **Setup > Preferences > Plugins**.
+  - **Live Release Catalog Sync**: Fetches `https://swtdr34mz-afk.github.io/releases.json` in the background (with a built-in 49-plugin offline catalog fallback covering Synths, Drum Machines, and FX) and automatically discovers any newly published desktop VST3/CLAP plugins.
+  - **Search & Category Filters**: Filter instantly by **All**, **Synths**, **Drums**, **FX**, **Installed**, or **Updates**, plus live keyword search across names and descriptions.
+  - **One-Click Install, Update, Update All & Remove**: Downloads platform archives (`-Windows.zip` / `-macOS.zip` / `-Linux.tar.gz`) in a background worker, safely extracts `.vst3` (and `.clap`) bundles with zip-slip path traversal protection directly into the per-user VST3 folder (`%LOCALAPPDATA%\Programs\Common\VST3\SoundCraft-Portal` on Windows — no admin rights required), tracks installed versions in `installed.json`, and **automatically rescans VST3 plugins** so newly installed plugins appear immediately in Mixer Inserts and Instrument slots without restarting.
 
 ---
 

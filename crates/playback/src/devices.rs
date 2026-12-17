@@ -83,26 +83,16 @@ pub(crate) fn device_name(d: &cpal::Device) -> Option<String> {
 /// rates so the dropdown still shows the driver.
 fn describe(d: &cpal::Device, default_name: Option<&str>, output: bool, is_asio: bool) -> Option<DeviceInfo> {
     let name = device_name(d)?;
-    let ranges: Vec<cpal::SupportedStreamConfigRange> = if output {
-        d.supported_output_configs().ok().map(Iterator::collect)
-    } else {
-        d.supported_input_configs().ok().map(Iterator::collect)
-    }
-    .map(|r: Vec<_>| r.into_iter().filter(|c| format_rank(c.sample_format()).is_some()).collect())
-    .unwrap_or_default();
+    let ranges: Vec<cpal::SupportedStreamConfigRange> =
+        if output { d.supported_output_configs().ok().map(Iterator::collect) } else { d.supported_input_configs().ok().map(Iterator::collect) }
+            .map(|r: Vec<_>| r.into_iter().filter(|c| format_rank(c.sample_format()).is_some()).collect())
+            .unwrap_or_default();
     if ranges.is_empty() && !is_asio {
         return None;
     }
     let is_default = default_name == Some(name.as_str());
     if ranges.is_empty() {
-        return Some(DeviceInfo {
-            name,
-            is_default,
-            max_channels: 0,
-            sample_rates: STANDARD_RATES.to_vec(),
-            buffer_min: None,
-            buffer_max: None,
-        });
+        return Some(DeviceInfo { name, is_default, max_channels: 0, sample_rates: STANDARD_RATES.to_vec(), buffer_min: None, buffer_max: None });
     }
     let max_channels = ranges.iter().map(cpal::SupportedStreamConfigRange::channels).max().unwrap_or(0);
     let sample_rates = STANDARD_RATES.iter().copied().filter(|r| ranges.iter().any(|c| c.contains_rate(*r))).collect();

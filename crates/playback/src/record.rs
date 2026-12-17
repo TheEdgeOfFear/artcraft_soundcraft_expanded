@@ -237,16 +237,18 @@ impl Recorder {
     /// Like [`Self::open_with`], reusing `shared_device` when on ASIO (or when enumeration fails
     /// because a single-instance ASIO driver is already loaded by the output stream) and preferring
     /// `fallback_rate` when `audio.sample_rate` is unset so input and output run at the same rate.
-    pub fn open_with_device(audio: &crate::AudioConfig, shared_device: Option<&cpal::Device>, fallback_rate: Option<u32>) -> Result<Recorder, String> {
+    pub fn open_with_device(
+        audio: &crate::AudioConfig,
+        shared_device: Option<&cpal::Device>,
+        fallback_rate: Option<u32>,
+    ) -> Result<Recorder, String> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let is_asio = audio.system.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("ASIO"));
         let device = if is_asio && let Some(dev) = shared_device {
             dev.clone()
         } else {
             let host = crate::devices::host(audio);
-            crate::devices::device(&host, audio.input.as_deref(), false)
-                .or_else(|| shared_device.cloned())
-                .ok_or("no audio input device")?
+            crate::devices::device(&host, audio.input.as_deref(), false).or_else(|| shared_device.cloned()).ok_or("no audio input device")?
         };
         let name = crate::devices::device_name(&device).unwrap_or_else(|| "Input".into());
         // At the chosen rate (or active output rate) when the device offers it, so input and output

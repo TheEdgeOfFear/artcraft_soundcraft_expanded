@@ -2,6 +2,7 @@
 
 pub mod auto_pan;
 pub mod cab_ir;
+pub mod drum_rack;
 pub mod drums;
 pub mod dynamics;
 pub mod eq;
@@ -12,6 +13,7 @@ pub mod modulation;
 pub mod neural_amp;
 pub mod phase_align;
 pub mod pitch;
+pub mod rack_mod;
 pub mod reverb;
 pub mod sampler;
 pub mod strip;
@@ -30,6 +32,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &metal_gate::METAL_GATE_INFO,
     &dynamics::DEESS_INFO,
     &dynamics::MAX_INFO,
+    &rack_mod::TRANSIENT_SHAPER_INFO,
     &strip::STRIP_INFO,
     &reverb::ROOM_INFO,
     &reverb::PLATE_INFO,
@@ -56,8 +59,10 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &utility::DC_INFO,
     &utility::GEN_INFO,
     &utility::DITHER_INFO,
+    &rack_mod::RACK_UTILITY_INFO,
     &synth::SYNTH_INFO,
     &drums::DRUM_INFO,
+    &drum_rack::DRUM_RACK_INFO,
     &sampler::SAMPLER_INFO,
 ];
 
@@ -71,6 +76,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "metal_gate" => Box::new(metal_gate::MetalGate::new()),
         "de_esser" => Box::new(dynamics::DeEsser::new()),
         "maximizer" => Box::new(dynamics::Maximizer::new()),
+        "transient_shaper" => Box::new(rack_mod::TransientShaper::new()),
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
         "room_reverb" => Box::new(reverb::Reverb::room()),
         "plate_reverb" => Box::new(reverb::Reverb::plate()),
@@ -97,8 +103,10 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "dc_offset_removal" => Box::new(utility::DcRemoval::new()),
         "signal_generator" => Box::new(utility::SignalGenerator::new()),
         "dither" => Box::new(utility::Dither::new()),
+        "rack_utility" => Box::new(rack_mod::RackUtility::new()),
         "subtractive_synth" => Box::new(synth::SubtractiveSynth::new()),
         "drum_synth" => Box::new(drums::DrumSynth::new()),
+        "drum_rack" => Box::new(drum_rack::DrumRack::new()),
         "sampler" => Box::new(sampler::Sampler::new()),
         _ => return None,
     })

@@ -41,7 +41,10 @@ impl SoundApp {
 
     /// Periodic Session File Auto Backup controlled by Preferences › Operation › Auto Backup.
     pub(crate) fn auto_backup(&mut self) {
-        let enabled = self.ui.prefs_values.get_bool(&crate::preferences::pref_key(crate::preferences::PreferencesPage::Operation, "Auto Backup", "Enable Session File Auto Backup"), false);
+        let enabled = self.ui.prefs_values.get_bool(
+            &crate::preferences::pref_key(crate::preferences::PreferencesPage::Operation, "Auto Backup", "Enable Session File Auto Backup"),
+            false,
+        );
         if !enabled || self.engine.transport.recording || !self.has_unsaved_changes() {
             return;
         }

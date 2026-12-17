@@ -1,6 +1,8 @@
 use super::modifiers::OPEN_EXTRA_WINDOW;
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
-use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use super::{
+    Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, Ui, bold, groove, json, pos2, raised_key, shade, vec2,
+};
 
 /// Active drag-and-drop state for an insert or send slot.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -214,10 +216,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
     let name = ins.as_ref().map(|i| info.map_or(i.plugin.as_str(), |p| p.short_name)).unwrap_or_default();
     if resp.drag_started() && ins.is_some() {
-        begin_slot_drag(
-            ui.ctx(),
-            SlotDrag { is_send: false, from_track: id, from_slot: slot, label: name.to_string() },
-        );
+        begin_slot_drag(ui.ctx(), SlotDrag { is_send: false, from_track: id, from_slot: slot, label: name.to_string() });
     }
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),

@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, channel};
 pub enum UtilityTab {
     #[default]
     GuitarMetalRig,
+    PluginPortal,
     TrackManager,
     SampleBrowser,
     LyricsAndSpeech,
@@ -122,6 +123,9 @@ pub struct StudioToolsState {
     trigger_hpf_hz: f32,
     trigger_lpf_hz: f32,
     comp_xfade_ms: f32,
+
+    // Built-in Open-Source Plugin Portal (SWTDR34MZ / P0RT4L)
+    pub portal: crate::plugin_portal::PluginPortalState,
 }
 
 impl Default for StudioToolsState {
@@ -172,6 +176,7 @@ impl Default for StudioToolsState {
             trigger_hpf_hz: 40.0,
             trigger_lpf_hz: 12000.0,
             comp_xfade_ms: 5.0,
+            portal: crate::plugin_portal::PluginPortalState::default(),
         }
     }
 }
@@ -181,6 +186,7 @@ pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
     step_batch_bounce(app, ctx);
     step_stems(app, ctx);
     step_whisper(app, ctx);
+    crate::plugin_portal::step(app, ctx);
 }
 
 fn step_batch_bounce(app: &mut SoundApp, ctx: &egui::Context) {
@@ -348,6 +354,7 @@ fn show_utilities_window(app: &mut SoundApp, ctx: &egui::Context) {
             ui.horizontal_wrapped(|ui| {
                 for (tab, label) in [
                     (UtilityTab::GuitarMetalRig, "Guitar & Metal Rig"),
+                    (UtilityTab::PluginPortal, "Plugin Portal (SWTDR34MZ)"),
                     (UtilityTab::TrackManager, "Track Manager & FX Chains"),
                     (UtilityTab::SampleBrowser, "Sample Browser"),
                     (UtilityTab::LyricsAndSpeech, "Lyrics & Speech Search"),
@@ -362,6 +369,7 @@ fn show_utilities_window(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             match app.studio_tools.active_tab {
                 UtilityTab::GuitarMetalRig => guitar_metal_rig_ui(app, ui),
+                UtilityTab::PluginPortal => crate::plugin_portal::show_tab(app, ui),
                 UtilityTab::TrackManager => track_manager_ui(app, ui),
                 UtilityTab::SampleBrowser => sample_browser_ui(app, ui),
                 UtilityTab::LyricsAndSpeech => lyrics_and_speech_ui(app, ui),

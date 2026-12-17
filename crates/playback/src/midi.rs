@@ -44,6 +44,58 @@ use std::time::Instant;
 pub(crate) const INCOMING: usize = 1024;
 /// Recorded events waiting for the UI thread, which collects every frame.
 const RECORDED: usize = 16_384;
+/// Always-on retrospective MIDI ring capacity (keeps the most recent live messages for capture).
+const RETRO_CAP: usize = 4096;
+
+/// Lock-free single-writer (under `writers` mutex) overwritable circular ring for retrospective MIDI capture.
+struct RetroRing {
+    stamps: Vec<AtomicI64>,
+    events: Vec<AtomicU32>,
+    write: AtomicUsize,
+}
+
+impl RetroRing {
+    fn new() -> Self {
+        Self {
+            stamps: (0..RETRO_CAP).map(|_| AtomicI64::new(0)).collect(),
+            events: (0..RETRO_CAP).map(|_| AtomicU32::new(0)).collect(),
+            write: AtomicUsize::new(0),
+        }
+    }
+
+    fn push(&self, stamp: i64, event: u32) {
+        let w = self.write.load(Ordering::Relaxed);
+        let idx = w % RETRO_CAP;
+        if let (Some(s), Some(e)) = (self.stamps.get(idx), self.events.get(idx)) {
+            s.store(stamp, Ordering::Relaxed);
+            e.store(event, Ordering::Relaxed);
+            self.write.store(w.wrapping_add(1), Ordering::Release);
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.write.load(Ordering::Acquire).min(RETRO_CAP)
+    }
+
+    fn clear(&self) {
+        self.write.store(0, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> Vec<(i64, u8, u8, u8)> {
+        let total = self.write.load(Ordering::Acquire);
+        let count = total.min(RETRO_CAP);
+        let start = total.saturating_sub(count);
+        let mut out = Vec::with_capacity(count);
+        for k in start..total {
+            let idx = k % RETRO_CAP;
+            let (Some(s), Some(e)) = (self.stamps.get(idx), self.events.get(idx)) else { continue };
+            let stamp = s.load(Ordering::Relaxed);
+            let msg = unpack(e.load(Ordering::Relaxed));
+            out.push((stamp, msg.status, msg.data1, msg.data2));
+        }
+        out
+    }
+}
 
 /// A fixed-size queue of stamped events for one reader and one writer at a time. Lock-free.
 struct Ring {
@@ -189,6 +241,8 @@ pub struct MidiFeed {
     /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
     stop_pass: AtomicU64,
+    /// Always-on retrospective MIDI capture buffer (recovers recent playing even without Record armed).
+    retro: RetroRing,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
     test_clock: AtomicI64,
@@ -218,6 +272,7 @@ impl Default for MidiFeed {
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
+            retro: RetroRing::new(),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
         }
@@ -278,6 +333,28 @@ impl MidiFeed {
         self.receive_from(Some(open), port, bytes);
     }
 
+    /// Injects a live MIDI message from an internal virtual source (e.g. Rack Step Sequencer,
+    /// 16-Pad Drum Rack, or Clip Launcher) onto the dedicated `"SoundCraft Rack"` port.
+    pub fn inject_virtual(&self, bytes: &[u8]) {
+        let port = self.ports.assign("SoundCraft Rack");
+        self.receive_from(None, port, bytes);
+    }
+
+    /// Number of events currently held in the always-on retrospective MIDI capture buffer.
+    pub fn retrospective_count(&self) -> usize {
+        self.retro.len()
+    }
+
+    /// Snapshots all events in the retrospective MIDI buffer as `(timestamp_us, status, data1, data2)`.
+    pub fn snapshot_retrospective(&self) -> Vec<(i64, u8, u8, u8)> {
+        self.retro.snapshot()
+    }
+
+    /// Clears the retrospective MIDI capture buffer.
+    pub fn clear_retrospective(&self) {
+        self.retro.clear();
+    }
+
     fn receive_from(&self, open: Option<&AtomicBool>, port: u8, bytes: &[u8]) {
         let Some(&status) = bytes.first().filter(|s| (0x80..0xF0).contains(*s)) else { return };
         // Program change and channel pressure have one data byte, the rest two.
@@ -295,6 +372,7 @@ impl MidiFeed {
                 return;
             }
             let now = self.now();
+            self.retro.push(now, e);
             // Losses from a full queue go into the queue first, where they happened: ahead of
             // the first event that fits again. Each mark carries the time its port's events
             // were dropped at (nothing of that port got into the queue since), so the audio

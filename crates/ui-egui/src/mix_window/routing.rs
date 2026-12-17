@@ -136,10 +136,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
                     if let Some(ins) = ins_opt {
                         let pname = plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
                         let slot_letter = char::from(b'A' + u8::try_from(slot).unwrap_or(0).min(25));
-                        plugin_targets.push((
-                            format!("{} — {pname} ({slot_letter})", tr.name),
-                            format!("PLUGIN:{}:{slot}", tr.id.0),
-                        ));
+                        plugin_targets.push((format!("{} — {pname} ({slot_letter})", tr.name), format!("PLUGIN:{}:{slot}", tr.id.0)));
                     }
                 }
             }

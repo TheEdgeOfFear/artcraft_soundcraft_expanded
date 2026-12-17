@@ -35,46 +35,164 @@ use value_forms::HiddenWhen as _;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
-    NewSession { name: String, sample_rate: u32, demo: bool },
-    Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
-    RenameTrack { id: TrackId, name: String },
-    RenameClip { id: ClipId, name: String },
+    NewSession {
+        name: String,
+        sample_rate: u32,
+        demo: bool,
+    },
+    Bounce {
+        path: String,
+        format: EncodeFormat,
+        bit_depth: String,
+        normalize: bool,
+        dither: bool,
+    },
+    RenameTrack {
+        id: TrackId,
+        name: String,
+    },
+    RenameClip {
+        id: ClipId,
+        name: String,
+    },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
-    ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
+    ClearClips {
+        clips: Vec<ClipId>,
+        sources: Vec<SourceId>,
+        message: String,
+    },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
-    Unloop { clips: Vec<ClipId> },
+    Unloop {
+        clips: Vec<ClipId>,
+    },
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
-    DeleteTracks { tracks: Vec<TrackId>, names: Vec<String>, message: String },
-    PathPrompt { cmd: String, title: String, path: String, key: String },
-    Number { cmd: String, title: String, key: String, value: f64, suffix: String },
-    TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
+    DeleteTracks {
+        tracks: Vec<TrackId>,
+        names: Vec<String>,
+        message: String,
+    },
+    PathPrompt {
+        cmd: String,
+        title: String,
+        path: String,
+        key: String,
+    },
+    Number {
+        cmd: String,
+        title: String,
+        key: String,
+        value: f64,
+        suffix: String,
+    },
+    TempoChange {
+        at: Samples,
+        bpm: f64,
+    }, // from double-clicking the tempo ruler
     Spot(crate::spot::Spot),
-    Fades { shape: String },
-    StripSilence { threshold: f64, min_ms: f64, pre_ms: f64, post_ms: f64 },
+    Fades {
+        shape: String,
+    },
+    StripSilence {
+        threshold: f64,
+        min_ms: f64,
+        pre_ms: f64,
+        post_ms: f64,
+    },
     // Strip Silence › Rename: `strip` holds the Strip Silence values to return to.
-    StripSilenceRename { strip: [f64; 4], names: StripNames },
+    StripSilenceRename {
+        strip: [f64; 4],
+        names: StripNames,
+    },
     // Clip List › Auto Rename: the names that editing gives the clips it separates from `clips`.
-    AutoRename { clips: Vec<ClipId>, names: StripNames },
+    AutoRename {
+        clips: Vec<ClipId>,
+        names: StripNames,
+    },
     // `id: None` creates (Track › Group…); `id: Some` modifies that group (Groups list › Modify Group…).
-    Group { id: Option<GroupId>, name: String, edit: bool, mix: bool, members: Vec<(u64, String, bool)> },
-    Session { frame_rate: String, bit_depth: String },
+    Group {
+        id: Option<GroupId>,
+        name: String,
+        edit: bool,
+        mix: bool,
+        members: Vec<(u64, String, bool)>,
+    },
+    Session {
+        frame_rate: String,
+        bit_depth: String,
+    },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
-    Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
-    ScoreSetup { title: String, composer: String, bars_per_system: u32, show_track_names: bool },
-    SaveChanges { then: (String, Value) },
-    SetupDiskAllocation { path: String },
-    SetupPeripherals { sync_mode: String, machine_control: bool },
-    SetupMachineArming { profile: String, tracks: Vec<(u64, String, bool)> },
-    SetupOffset { cmd: String, title: String, frames: i32 },
-    SetupTextSetting { cmd: String, title: String, label: String, key: String, value: String },
-    SetupTranscription { enabled: bool, language: String },
-    SetupMidiStudio { devices: Vec<String>, new_device: String },
-    SetupMidiBeatClock { enabled: bool, destination: String, offset: f64 },
-    SetupMidiInputFilter { filtered: [bool; 8] },
-    SetupClickCountoff { volume_db: f32, accent_note: u8, normal_note: u8, accent_vel: u8, normal_vel: u8, countoff: bool, countoff_bars: u8, only_during_record: bool },
-    EventIdentifyBeat { start_bar: u32, end_bar: u32 },
+    Loop {
+        by: LoopBy,
+        count: u32,
+        length: String,
+        format: soundcraft_time::TimeFormat,
+        start: Samples,
+        filled: (String, Samples),
+    },
+    ScoreSetup {
+        title: String,
+        composer: String,
+        bars_per_system: u32,
+        show_track_names: bool,
+    },
+    SaveChanges {
+        then: (String, Value),
+    },
+    SetupDiskAllocation {
+        path: String,
+    },
+    SetupPeripherals {
+        sync_mode: String,
+        machine_control: bool,
+    },
+    SetupMachineArming {
+        profile: String,
+        tracks: Vec<(u64, String, bool)>,
+    },
+    SetupOffset {
+        cmd: String,
+        title: String,
+        frames: i32,
+    },
+    SetupTextSetting {
+        cmd: String,
+        title: String,
+        label: String,
+        key: String,
+        value: String,
+    },
+    SetupTranscription {
+        enabled: bool,
+        language: String,
+    },
+    SetupMidiStudio {
+        devices: Vec<String>,
+        new_device: String,
+    },
+    SetupMidiBeatClock {
+        enabled: bool,
+        destination: String,
+        offset: f64,
+    },
+    SetupMidiInputFilter {
+        filtered: [bool; 8],
+    },
+    SetupClickCountoff {
+        volume_db: f32,
+        accent_note: u8,
+        normal_note: u8,
+        accent_vel: u8,
+        normal_vel: u8,
+        countoff: bool,
+        countoff_bars: u8,
+        only_during_record: bool,
+    },
+    EventIdentifyBeat {
+        start_bar: u32,
+        end_bar: u32,
+    },
 }
 
 /// The Clip Looping dialog's choice of how far a clip is looped.
@@ -254,11 +372,11 @@ impl Dialogs {
     }
 
     fn edit_text(edit: &soundcraft_model::EditState, key: &str) -> Option<String> {
-    let prefix = format!("{key}=");
-    edit.flags.iter().find_map(|f| f.strip_prefix(&prefix)).map(str::to_string)
-}
+        let prefix = format!("{key}=");
+        edit.flags.iter().find_map(|f| f.strip_prefix(&prefix)).map(str::to_string)
+    }
 
-/// Open the dialog for a command; false when the command has no dialog.
+    /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
         // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
@@ -439,7 +557,9 @@ impl Dialogs {
                 value: "C major".into(),
             },
             "event.identify_beat" => Dialog::EventIdentifyBeat { start_bar: 1, end_bar: 2 },
-            "event.renumber_bars" => Dialog::Number { cmd: id.into(), title: "Renumber Bars".into(), key: "start_bar".into(), value: 1.0, suffix: "bar".into() },
+            "event.renumber_bars" => {
+                Dialog::Number { cmd: id.into(), title: "Renumber Bars".into(), key: "start_bar".into(), value: 1.0, suffix: "bar".into() }
+            }
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
@@ -553,6 +673,217 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
 }
 
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
+fn new_session_form(ui: &mut egui::Ui, name: &mut String, sample_rate: &mut u32, demo: &mut bool, enter: bool) -> Option<(String, Value)> {
+    ui.horizontal(|ui| {
+        ui.label(crate::localization::text("Name"));
+        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+    });
+    egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+        for r in soundcraft_time::SampleRate::COMMON {
+            ui.selectable_value(sample_rate, r, format!("{r} Hz"));
+        }
+    });
+    crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
+    if buttons(ui, "Create", enter) {
+        Some(("session.new".into(), json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }})))
+    } else {
+        None
+    }
+}
+
+fn bounce_dialog_form(
+    app: &mut SoundApp,
+    ui: &mut egui::Ui,
+    fields: (&mut String, &mut EncodeFormat, &mut String, &mut bool, &mut bool),
+    enter: bool,
+) -> Option<Value> {
+    let (path, format, bit_depth, normalize, dither) = fields;
+    bounce_file_row(app, ui, path, format);
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
+            for &f in EncodeFormat::ALL {
+                ui.selectable_value(format, f, f.container().name());
+            }
+        });
+        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
+            for b in ["16", "24", "32f"] {
+                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+            }
+        });
+    });
+    crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
+    // 32-bit float keeps every sample as it is: there is nothing to dither.
+    ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
+        crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)")).on_hover_text(crate::localization::text(
+            "Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers.",
+        ));
+    });
+    ui.label(
+        egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
+            .small()
+            .color(Tokens::current().text_dim),
+    );
+    if buttons(ui, "Bounce", enter) {
+        let p = bounce_path(path, *format);
+        Some(
+            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
+        )
+    } else {
+        None
+    }
+}
+
+fn group_dialog_form(
+    ui: &mut egui::Ui,
+    id: Option<soundcraft_model::GroupId>,
+    fields: (&mut String, &mut bool, &mut bool, &mut [(u64, String, bool)]),
+    enter: bool,
+) -> Option<(String, Value)> {
+    let (name, edit, mix, members) = fields;
+    ui.horizontal(|ui| {
+        ui.label(crate::localization::text("Name"));
+        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+    });
+    ui.horizontal(|ui| {
+        crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
+        crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
+    });
+    ui.label(crate::localization::text("Tracks"));
+    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+        for (_, n, on) in members.iter_mut() {
+            crate::widgets::checkbox(ui, on, n.as_str());
+        }
+    });
+    let ids: Vec<u64> = members.iter().filter(|m| m.2).map(|m| m.0).collect();
+    if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
+        let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
+        let cmd = match id {
+            Some(g) => {
+                params["group"] = json!(g.0);
+                "track.group_modify"
+            }
+            None => "track.group",
+        };
+        Some((cmd.into(), params))
+    } else {
+        None
+    }
+}
+
+fn session_setup_form(ui: &mut egui::Ui, frame_rate: &mut String, bit_depth: &mut String, enter: bool) -> Option<(String, Value)> {
+    egui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(
+        ui,
+        |ui| {
+            for r in soundcraft_time::FrameRate::ALL {
+                ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
+            }
+        },
+    );
+    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(
+        ui,
+        |ui| {
+            for b in ["16", "24", "32f"] {
+                ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
+            }
+        },
+    );
+    if buttons(ui, "OK", enter) { Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth}))) } else { None }
+}
+
+fn loop_dialog_form(
+    ui: &mut egui::Ui,
+    s: &soundcraft_model::Session,
+    fields: (&mut LoopBy, &mut u32, &mut String, soundcraft_time::TimeFormat, soundcraft_time::Samples, &(String, soundcraft_time::Samples)),
+    enter: bool,
+) -> Option<(String, Value)> {
+    let (by, count, length, format, start, filled) = fields;
+    ui.horizontal(|ui| {
+        let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
+        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
+    });
+    ui.horizontal(|ui| {
+        let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
+        ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
+        ui.label(crate::localization::text(format.label()));
+    });
+    ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
+    let params = loop_params(s, *by, *count, length, format, start, filled);
+    if buttons_enabled(ui, "OK", enter, params.is_some()) { params.map(|p| ("clip.loop".into(), p)) } else { None }
+}
+
+fn save_changes_form(ui: &mut egui::Ui, name: &str, then: &(String, Value), enter: bool) -> (Option<(String, Value)>, Option<(String, Value)>) {
+    let revert = then.0 == "session.revert";
+    if revert || cfg!(target_arch = "wasm32") {
+        let (question, ok) = if revert {
+            (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
+        } else {
+            (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
+        };
+        ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
+        if buttons(ui, ok, false) {
+            return (Some(then.clone()), None);
+        }
+        return (None, None);
+    }
+    ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
+    ui.separator();
+    let mut act = None;
+    let mut save_first = None;
+    ui.horizontal(|ui| {
+        if ui.button(crate::localization::text("Don't Save")).clicked() {
+            act = Some(then.clone());
+        }
+        if buttons(ui, "Save", enter) {
+            save_first = Some(then.clone());
+        }
+    });
+    (act, save_first)
+}
+
+fn disk_allocation_form(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, enter: bool) -> Option<(String, Value)> {
+    ui.label(crate::localization::text("Audio record folder for this session:"));
+    ui.horizontal(|ui| {
+        crate::widgets::named_text_field(ui.text_edit_singleline(path), crate::localization::text("Disk allocation folder"));
+        if let Some(pick) = &app.services.pick_folder
+            && ui.button(crate::localization::text("Browse…")).clicked()
+            && let Some(dir) = pick(std::path::Path::new(path.as_str()))
+        {
+            *path = dir.to_string_lossy().into_owned();
+        }
+    });
+    if buttons(ui, "OK", enter) { Some(("setup.disk_allocation".into(), json!({"path": path}))) } else { None }
+}
+
+fn score_setup_form(
+    ui: &mut egui::Ui,
+    title: &mut String,
+    composer: &mut String,
+    bars_per_system: &mut u32,
+    show_track_names: &mut bool,
+    enter: bool,
+) -> Option<(String, Value)> {
+    egui::Grid::new("score_setup").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
+        ui.label(crate::localization::text("Title"));
+        crate::widgets::named_text_field(ui.text_edit_singleline(title), crate::localization::text("Score title"));
+        ui.end_row();
+        ui.label(crate::localization::text("Composer"));
+        crate::widgets::named_text_field(ui.text_edit_singleline(composer), crate::localization::text("Score composer"));
+        ui.end_row();
+        ui.label(crate::localization::text("Bars per system"));
+        ui.add(egui::DragValue::new(bars_per_system).range(1..=16)).accessible_name(crate::localization::text("Bars per system"));
+        ui.end_row();
+    });
+    crate::widgets::checkbox(ui, show_track_names, crate::localization::text("Show track names"));
+    if buttons(ui, "OK", enter) {
+        Some((
+            "file.score_setup".into(),
+            json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),
+        ))
+    } else {
+        None
+    }
+}
+
 fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, format: &mut EncodeFormat) {
     ui.horizontal(|ui| {
         ui.label(crate::localization::text("File"));
@@ -806,53 +1137,13 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::NewSession { name, sample_rate, demo } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                        for r in soundcraft_time::SampleRate::COMMON {
-                            ui.selectable_value(sample_rate, r, format!("{r} Hz"));
-                        }
-                    });
-                    crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
-                    if buttons(ui, "Create", enter) {
-                        action = Some((
-                            "session.new".into(),
-                            json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }}),
-                        ));
+                    if let Some(a) = new_session_form(ui, name, sample_rate, demo, enter) {
+                        action = Some(a);
                     }
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
-                    bounce_file_row(app, ui, path, format);
-                    ui.horizontal(|ui| {
-                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
-                            for &f in EncodeFormat::ALL {
-                                ui.selectable_value(format, f, f.container().name());
-                            }
-                        });
-                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
-                    });
-                    crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
-                    // 32-bit float keeps every sample as it is: there is nothing to dither.
-                    ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
-                        crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
-                            .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
-                    });
-                    ui.label(
-                        egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
-                            .small()
-                            .color(Tokens::current().text_dim),
-                    );
-                    if buttons(ui, "Bounce", enter) {
-                        let p = bounce_path(path, *format);
-                        bounce_params = Some(
-                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
-                        );
+                    if let Some(p) = bounce_dialog_form(app, ui, (path, format, bit_depth, normalize, dither), enter) {
+                        bounce_params = Some(p);
                     }
                 }
                 Dialog::RenameTrack { id, name } => {
@@ -946,127 +1237,24 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::Group { id, name, edit, mix, members } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    ui.horizontal(|ui| {
-                        crate::widgets::checkbox(ui, edit, crate::localization::text("Edit group"));
-                        crate::widgets::checkbox(ui, mix, crate::localization::text("Mix group"));
-                    });
-                    ui.label(crate::localization::text("Tracks"));
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        for (_, n, on) in members.iter_mut() {
-                            crate::widgets::checkbox(ui, on, n.as_str());
-                        }
-                    });
-                    let ids: Vec<u64> = members.iter().filter(|m| m.2).map(|m| m.0).collect();
-                    // Both commands reject an empty group, so don't offer an OK that can only fail.
-                    if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
-                        let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
-                        let cmd = match id {
-                            Some(g) => {
-                                params["group"] = json!(g.0);
-                                "track.group_modify"
-                            }
-                            None => "track.group",
-                        };
-                        action = Some((cmd.into(), params));
-                    }
+                    action = group_dialog_form(ui, *id, (name, edit, mix, members), enter).or(action.take());
                 }
                 Dialog::Session { frame_rate, bit_depth } => {
-                    egui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(ui, |ui| {
-                        for r in soundcraft_time::FrameRate::ALL {
-                            ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
-                        }
-                    });
-                    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(ui, |ui| {
-                        for b in ["16", "24", "32f"] {
-                            ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
-                        }
-                    });
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth})));
-                    }
+                    action = session_setup_form(ui, frame_rate, bit_depth, enter).or(action.take());
                 }
                 Dialog::Loop { by, count, length, format, start, filled } => {
-                    let s = app.engine.session();
-                    ui.horizontal(|ui| {
-                        let count_label = ui.radio_value(by, LoopBy::Count, crate::localization::text("Number of Loops"));
-                        ui.add_enabled(*by == LoopBy::Count, egui::DragValue::new(count).range(1..=1000)).labelled_by(count_label.id);
-                    });
-                    ui.horizontal(|ui| {
-                        let length_label = ui.radio_value(by, LoopBy::Length, crate::localization::text("Loop Length"));
-                        ui.add_enabled(*by == LoopBy::Length, egui::TextEdit::singleline(length).desired_width(140.0)).labelled_by(length_label.id);
-                        ui.label(crate::localization::text(format.label()));
-                    });
-                    ui.radio_value(by, LoopBy::Fill, crate::localization::text("Loop Until End of Session or Next Clip"));
-                    let params = loop_params(s, *by, *count, length, *format, *start, filled);
-                    if buttons_enabled(ui, "OK", enter, params.is_some()) {
-                        action = params.map(|p| ("clip.loop".into(), p));
-                    }
+                    action = loop_dialog_form(ui, app.engine.session(), (by, count, length, *format, *start, filled), enter).or(action.take());
                 }
                 Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => {
-                    egui::Grid::new("score_setup").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-                        ui.label(crate::localization::text("Title"));
-                        // The painted label is not an accesskit name; name the field itself.
-                        crate::widgets::named_text_field(ui.text_edit_singleline(title), crate::localization::text("Score title"));
-                        ui.end_row();
-                        ui.label(crate::localization::text("Composer"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(composer), crate::localization::text("Score composer"));
-                        ui.end_row();
-                        ui.label(crate::localization::text("Bars per system"));
-                        ui.add(egui::DragValue::new(bars_per_system).range(1..=16)).accessible_name(crate::localization::text("Bars per system"));
-                        ui.end_row();
-                    });
-                    crate::widgets::checkbox(ui, show_track_names, crate::localization::text("Show track names"));
-                    if buttons(ui, "OK", enter) {
-                        action = Some((
-                            "file.score_setup".into(),
-                            json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),
-                        ));
-                    }
+                    action = score_setup_form(ui, title, composer, bars_per_system, show_track_names, enter).or(action.take());
                 }
                 Dialog::SaveChanges { then } => {
-                    let name = &app.engine.session().name;
-                    let revert = then.0 == "session.revert";
-                    if revert || cfg!(target_arch = "wasm32") {
-                        let (question, ok) = if revert {
-                            (crate::localized_format!("Revert “{name}” to its last saved version?", name = name), "Revert")
-                        } else {
-                            (crate::localized_format!("Close “{name}” without saving?", name = name), "Don't Save")
-                        };
-                        ui.label(crate::localized_format!("{question} Your changes will be lost.", question = question));
-                        if buttons(ui, ok, false) {
-                            action = Some(then.clone());
-                        }
-                    } else {
-                        ui.label(crate::localized_format!("Save changes to “{name}” before closing?", name = name));
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            if ui.button(crate::localization::text("Don't Save")).clicked() {
-                                action = Some(then.clone());
-                            }
-                            if buttons(ui, "Save", enter) {
-                                save_first = Some(then.clone());
-                            }
-                        });
-                    }
+                    let (a, sf) = save_changes_form(ui, &app.engine.session().name, then, enter);
+                    action = a.or(action.take());
+                    save_first = sf.or(save_first.take());
                 }
                 Dialog::SetupDiskAllocation { path } => {
-                    ui.label(crate::localization::text("Audio record folder for this session:"));
-                    ui.horizontal(|ui| {
-                        crate::widgets::named_text_field(ui.text_edit_singleline(path), crate::localization::text("Disk allocation folder"));
-                        if let Some(pick) = &app.services.pick_folder
-                            && ui.button(crate::localization::text("Browse…")).clicked()
-                            && let Some(dir) = pick(std::path::Path::new(path.as_str()))
-                        {
-                            *path = dir.to_string_lossy().into_owned();
-                        }
-                    });
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("setup.disk_allocation".into(), json!({"path": path})));
-                    }
+                    action = disk_allocation_form(app, ui, path, enter).or(action.take());
                 }
                 Dialog::SetupPeripherals { sync_mode, machine_control } => {
                     ui.set_min_width(360.0);
@@ -1082,10 +1270,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     ui.strong(crate::localization::text("Control Surface (Behringer X-Touch One / MCU)"));
                     crate::control_surface::preferences(app, ui);
                     if buttons(ui, "OK", enter) {
-                        action = Some((
-                            "setup.peripherals".into(),
-                            json!({"settings": {"sync_mode": sync_mode, "machine_control": *machine_control}}),
-                        ));
+                        action =
+                            Some(("setup.peripherals".into(), json!({"settings": {"sync_mode": sync_mode, "machine_control": *machine_control}})));
                     }
                 }
                 Dialog::SetupMachineArming { profile, tracks } => {
@@ -1184,10 +1370,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         app.ui.audio.midi_clock_out = *enabled;
                         app.ui.audio.midi_out_port = (!destination.is_empty()).then(|| destination.clone());
                         app.sync_midi_out_port();
-                        action = Some((
-                            "setup.midi_beat_clock".into(),
-                            json!({"enabled": *enabled, "destination": destination, "offset": *offset}),
-                        ));
+                        action = Some(("setup.midi_beat_clock".into(), json!({"enabled": *enabled, "destination": destination, "offset": *offset})));
                     }
                 }
                 Dialog::SetupMidiInputFilter { filtered } => {
@@ -1212,7 +1395,16 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("setup.midi_input_filter".into(), json!({"filter": filter, "allow": allow})));
                     }
                 }
-                Dialog::SetupClickCountoff { volume_db, accent_note, normal_note, accent_vel, normal_vel, countoff, countoff_bars, only_during_record } => {
+                Dialog::SetupClickCountoff {
+                    volume_db,
+                    accent_note,
+                    normal_note,
+                    accent_vel,
+                    normal_vel,
+                    countoff,
+                    countoff_bars,
+                    only_during_record,
+                } => {
                     egui::Grid::new("click_countoff_grid").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
                         ui.label(crate::localization::text("Click Volume (dB)"));
                         ui.add(egui::DragValue::new(volume_db).range(-60.0..=12.0).speed(0.5).suffix(" dB"));

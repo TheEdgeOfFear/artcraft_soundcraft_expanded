@@ -28,6 +28,7 @@ mod more_util;
 mod options;
 mod plugin_state;
 mod query;
+pub mod rack;
 mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
@@ -172,6 +173,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(strip_silence::specs());
         v.extend(stems::specs());
         v.extend(metal::specs());
+        v.extend(rack::specs());
         v.extend(transcript::specs());
         v.extend(room_tone::specs());
         #[cfg(test)]

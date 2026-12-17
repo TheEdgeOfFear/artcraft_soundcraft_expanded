@@ -69,9 +69,7 @@ impl StripMeter {
         if self.peaks.len() != 2 {
             self.peaks.resize(2, 0.0);
         }
-        for p in &mut self.peaks {
-            *p = v;
-        }
+        self.peaks.fill(v);
         self.peak = [v, v];
         self.gain_reduction_db = 0.0;
     }

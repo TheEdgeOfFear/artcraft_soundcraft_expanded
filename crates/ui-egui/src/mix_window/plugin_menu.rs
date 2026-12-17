@@ -69,6 +69,12 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
             pick_insert(app, ui, id, slot, &plugin);
         }
     });
+    ui.separator();
+    if ui.button(crate::localization::text("Get Free Plugins (Plugin Portal)...")).clicked() {
+        app.studio_tools.show_utilities = true;
+        app.studio_tools.active_tab = crate::studio_tools::UtilityTab::PluginPortal;
+        ui.close();
+    }
 }
 
 /// The instrument picker of an instrument track: a search field that takes typing at once, then
@@ -122,6 +128,12 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
     if let Some(plugin) = picked {
         run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+    }
+    ui.separator();
+    if ui.button(crate::localization::text("Get Free Plugins (Plugin Portal)...")).clicked() {
+        app.studio_tools.show_utilities = true;
+        app.studio_tools.active_tab = crate::studio_tools::UtilityTab::PluginPortal;
+        ui.close();
     }
 }
 

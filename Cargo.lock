@@ -6574,7 +6574,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "clap",
@@ -6603,7 +6603,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-au-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "log",
  "serde",
@@ -6613,7 +6613,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-automation"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "craft-audio",
@@ -6629,7 +6629,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-clap-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap-sys",
  "libc",
@@ -6645,7 +6645,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-cli"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "clap",
  "clap_complete",
@@ -6665,7 +6665,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-dsp"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "log",
  "proptest",
@@ -6676,7 +6676,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-engine"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "blake3",
  "cfb",
@@ -6710,7 +6710,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-interchange"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "cfb",
  "craft-aaf",
@@ -6723,7 +6723,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-midi"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "craft-midi",
  "proptest",
@@ -6731,7 +6731,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-mix"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "craft-audio",
  "log",
@@ -6747,14 +6747,14 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-model"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "craft-scraft-format",
 ]
 
 [[package]]
 name = "soundcraft-playback"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "cpal",
  "craft-audio",
@@ -6770,14 +6770,14 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-time"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "craft-time",
 ]
 
 [[package]]
 name = "soundcraft-ui-egui"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "chrono",
  "craft-audio",
@@ -6810,13 +6810,15 @@ dependencies = [
  "soundcraft-video",
  "soundcraft-vst3-host",
  "toml",
+ "ureq",
  "web-time",
  "zbus",
+ "zip",
 ]
 
 [[package]]
 name = "soundcraft-video"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "craft-media",
  "craft-video",
@@ -6827,7 +6829,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-vst3-host"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "libc",
  "libloading 0.9.0",
@@ -6846,7 +6848,7 @@ dependencies = [
 
 [[package]]
 name = "soundcraft-web"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "craft-audio",
  "craft-web-api",
@@ -7613,6 +7615,7 @@ dependencies = [
  "rustls-platform-verifier",
  "ureq-proto",
  "utf8-zero",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -8038,6 +8041,15 @@ name = "webpki-root-certs"
 version = "1.0.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e49d0e65abc00c142e8f9428da991da9f1a250c39be97459901eb12b9b49f62a"
+dependencies = [
+ "rustls-pki-types",
+]
+
+[[package]]
+name = "webpki-roots"
+version = "1.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
 ]
@@ -8777,7 +8789,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "1.1.0"
+version = "1.2.0"
 dependencies = [
  "serde_json",
 ]

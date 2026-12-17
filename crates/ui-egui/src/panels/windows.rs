@@ -500,7 +500,13 @@ fn device_combo(ui: &mut egui::Ui, id: &str, name: &str, value: &mut Option<Stri
 }
 
 /// Ensures the active ASIO device remains listed and selectable even when single-instance driver probing hides it.
-fn with_active_asio_device(devices: &[DeviceInfo], is_asio: bool, active_name: Option<&str>, active_rate: u32, active_channels: u16) -> Vec<DeviceInfo> {
+fn with_active_asio_device(
+    devices: &[DeviceInfo],
+    is_asio: bool,
+    active_name: Option<&str>,
+    active_rate: u32,
+    active_channels: u16,
+) -> Vec<DeviceInfo> {
     let mut out = devices.to_vec();
     if is_asio
         && let Some(name) = active_name
@@ -682,169 +688,169 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     let systems = audio_systems(ctx, false);
     win(ctx, &mut open, "Playback Engine", vec2(480.0, 520.0), |ui| {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        let t = Tokens::current();
-        egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
-            let system_label = ui.label(crate::localization::text("Audio system"));
-            let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
-            let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
-            let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
-                let before = draft.system.clone();
-                ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
-                for s in systems.iter() {
-                    ui.selectable_value(&mut draft.system, Some(s.name.clone()), &s.name);
-                }
-                if draft.system != before {
-                    // Device names belong to a system.
-                    draft.output = None;
-                    draft.input = None;
-                }
-            });
-            system.response.labelled_by(system_label.id);
-            ui.end_row();
-            let sys = chosen_system(&systems, &draft);
-            let is_asio = sys.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"));
-            let active_player = app.player.as_ref().filter(|p| !p.silent);
-            let active_name = active_player.map(|p| p.device_name.as_str());
-            let active_rate = active_player.map_or(0, |p| p.device_rate);
-            let active_out_ch = active_player.map_or(0, |p| p.device_channels);
-            let active_in_ch = app.recorder.as_ref().map_or(0u16, |r| u16::try_from(r.channels).unwrap_or(0));
-            let outputs = with_active_asio_device(sys.map_or(&[][..], |s| &s.outputs), is_asio, active_name, active_rate, active_out_ch);
-            let inputs = with_active_asio_device(sys.map_or(&[][..], |s| &s.inputs), is_asio, active_name, active_rate, active_in_ch);
-            ui.label(crate::localization::text("Output device"));
-            device_combo(ui, "pe-out", "Output device", &mut draft.output, &outputs);
-            ui.end_row();
-            ui.label(crate::localization::text("Input device"));
-            device_combo(ui, "pe-in", "Input device", &mut draft.input, &inputs);
-            ui.end_row();
-            let out = chosen_device(&outputs, draft.output.as_deref());
-            ui.label(crate::localization::text("Sample rate"));
-            number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
-            ui.end_row();
-            ui.label(crate::localization::text("Buffer size"));
-            // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
-            // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
-            let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
-            number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
-            ui.end_row();
-        });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            if ui.button(crate::localization::text("Refresh devices")).clicked() {
-                refresh = true;
-            }
-            let changed = draft != app.ui.audio;
-            if ui
-                .add_enabled(changed, egui::Button::new(crate::localization::text("Apply")))
-                .on_hover_text(crate::localization::text("Reopen the audio devices with these settings"))
-                .clicked()
-            {
-                apply = true;
-            }
-            if changed && ui.button(crate::localization::text("Revert")).clicked() {
-                draft = app.ui.audio.clone();
-            }
-        });
-        if draft != app.ui.audio {
-            // A new edit: the replaced ones are no longer the news.
-            ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
-            clear_replaced_edits_status(app);
-        } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
-            ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
-        }
-        ui.separator();
-        egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
-            ui.label(crate::localization::text("Output"));
-            ui.label(app.player.as_ref().map_or(crate::localization::text("none").to_string(), |p| {
-                if p.silent {
-                    crate::localization::text("no device (silent clock)").to_string()
-                } else {
-                    // On the device default, the size it runs at: on Core Audio not always the size
-                    // it started with, so "default" alone would not say what the device does.
-                    let buf = match (p.device_buffer, p.device_buffer_running) {
-                        (Some(b), _) => crate::localized_format!("{} samples", b),
-                        (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
-                        (None, None) => crate::localization::text("default buffer").to_string(),
-                    };
-                    crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
-                }
-            }));
-            ui.end_row();
-            if let Some(note) = buffer_note(app) {
-                ui.label("");
-                ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
-                ui.end_row();
-            }
-            ui.label(crate::localization::text("Input"));
-            ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
-                crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
-            }));
-            ui.end_row();
-            ui.label(crate::localization::text("Session rate"));
-            let sr = app.engine.session().sample_rate.hz();
-            let note = app
-                .player
-                .as_ref()
-                .filter(|p| !p.silent && p.device_rate != sr)
-                .map_or(String::new(), |_| crate::localization::text(" (resampled to the device rate)").to_string());
-            ui.label(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
-            ui.end_row();
-        });
-        ui.label(
-            egui::RichText::new(crate::localization::text(
-                "The mix adapts to the device buffer (down to 32-128 samples on ASIO) for low-latency live guitar monitoring.",
-            ))
-            .small()
-            .color(t.text_dim),
-        );
-        if let Some(p) = &app.player
-            && !p.silent
-            && p.device_rate > 0
-            && let Some(buf) = p.device_buffer_running.or(p.device_buffer)
-        {
-            let rt_ms = (f64::from(buf) * 2.0 / f64::from(p.device_rate)) * 1000.0;
-            ui.label(
-                egui::RichText::new(format!("Estimated round-trip buffer latency: {rt_ms:.2} ms ({buf} samples @ {} Hz)", p.device_rate))
-                    .small()
-                    .color(t.accent),
-            );
-        }
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.label(crate::localization::text("Recording Latency Offset (ms):"));
-            let mut ms = f32::from(draft.recording_offset_tenths_ms as i16) * 0.1;
-            if ui.add(egui::DragValue::new(&mut ms).range(-50.0..=50.0).speed(0.1).fixed_decimals(1).suffix(" ms")).changed() {
-                draft.recording_offset_tenths_ms = (ms * 10.0).round() as i32;
-            }
-            if draft.recording_offset_tenths_ms != 0 && ui.small_button("Reset").clicked() {
-                draft.recording_offset_tenths_ms = 0;
-            }
-        });
-        ui.horizontal(|ui| {
-            let midi_out_label = ui.label(crate::localization::text("External MIDI Output:"));
-            let cur_out = draft.midi_out_port.as_deref().unwrap_or("None");
-            let combo = egui::ComboBox::from_id_salt("pe-midi-out").selected_text(cur_out).show_ui(ui, |ui| {
-                if ui.selectable_label(draft.midi_out_port.is_none(), "None").clicked() {
-                    draft.midi_out_port = None;
-                }
-                for port in soundcraft_playback::midi_out::MidiOutHub::list_ports() {
-                    let sel = draft.midi_out_port.as_deref() == Some(port.as_str());
-                    if ui.selectable_label(sel, &port).clicked() {
-                        draft.midi_out_port = Some(port);
+            let t = Tokens::current();
+            egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
+                let system_label = ui.label(crate::localization::text("Audio system"));
+                let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
+                let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
+                let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
+                    let before = draft.system.clone();
+                    ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
+                    for s in systems.iter() {
+                        ui.selectable_value(&mut draft.system, Some(s.name.clone()), &s.name);
                     }
+                    if draft.system != before {
+                        // Device names belong to a system.
+                        draft.output = None;
+                        draft.input = None;
+                    }
+                });
+                system.response.labelled_by(system_label.id);
+                ui.end_row();
+                let sys = chosen_system(&systems, &draft);
+                let is_asio = sys.is_some_and(|s| s.name.eq_ignore_ascii_case("ASIO"));
+                let active_player = app.player.as_ref().filter(|p| !p.silent);
+                let active_name = active_player.map(|p| p.device_name.as_str());
+                let active_rate = active_player.map_or(0, |p| p.device_rate);
+                let active_out_ch = active_player.map_or(0, |p| p.device_channels);
+                let active_in_ch = app.recorder.as_ref().map_or(0u16, |r| u16::try_from(r.channels).unwrap_or(0));
+                let outputs = with_active_asio_device(sys.map_or(&[][..], |s| &s.outputs), is_asio, active_name, active_rate, active_out_ch);
+                let inputs = with_active_asio_device(sys.map_or(&[][..], |s| &s.inputs), is_asio, active_name, active_rate, active_in_ch);
+                ui.label(crate::localization::text("Output device"));
+                device_combo(ui, "pe-out", "Output device", &mut draft.output, &outputs);
+                ui.end_row();
+                ui.label(crate::localization::text("Input device"));
+                device_combo(ui, "pe-in", "Input device", &mut draft.input, &inputs);
+                ui.end_row();
+                let out = chosen_device(&outputs, draft.output.as_deref());
+                ui.label(crate::localization::text("Sample rate"));
+                number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
+                ui.end_row();
+                ui.label(crate::localization::text("Buffer size"));
+                // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
+                // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
+                let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
+                number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
+                ui.end_row();
+            });
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if ui.button(crate::localization::text("Refresh devices")).clicked() {
+                    refresh = true;
+                }
+                let changed = draft != app.ui.audio;
+                if ui
+                    .add_enabled(changed, egui::Button::new(crate::localization::text("Apply")))
+                    .on_hover_text(crate::localization::text("Reopen the audio devices with these settings"))
+                    .clicked()
+                {
+                    apply = true;
+                }
+                if changed && ui.button(crate::localization::text("Revert")).clicked() {
+                    draft = app.ui.audio.clone();
                 }
             });
-            combo.response.labelled_by(midi_out_label.id);
-            crate::widgets::checkbox(ui, &mut draft.midi_clock_out, crate::localization::text("Send MIDI Clock (24 PPQN)"));
-        });
-        let mut dc = app.engine.session().edit.delay_compensation;
-        if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
-            let _ = app.run("options.delay_compensation", json!({"value": dc}));
-        }
-        if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
-            app.reconnect_audio();
-        }
-        ui.separator();
-        midi_inputs(app, ui);
+            if draft != app.ui.audio {
+                // A new edit: the replaced ones are no longer the news.
+                ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
+                clear_replaced_edits_status(app);
+            } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
+                ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
+            }
+            ui.separator();
+            egui::Grid::new("pe-state").num_columns(2).show(ui, |ui| {
+                ui.label(crate::localization::text("Output"));
+                ui.label(app.player.as_ref().map_or(crate::localization::text("none").to_string(), |p| {
+                    if p.silent {
+                        crate::localization::text("no device (silent clock)").to_string()
+                    } else {
+                        // On the device default, the size it runs at: on Core Audio not always the size
+                        // it started with, so "default" alone would not say what the device does.
+                        let buf = match (p.device_buffer, p.device_buffer_running) {
+                            (Some(b), _) => crate::localized_format!("{} samples", b),
+                            (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
+                            (None, None) => crate::localization::text("default buffer").to_string(),
+                        };
+                        crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
+                    }
+                }));
+                ui.end_row();
+                if let Some(note) = buffer_note(app) {
+                    ui.label("");
+                    ui.label(egui::RichText::new(buffer_note_text(note)).color(ui.visuals().warn_fg_color));
+                    ui.end_row();
+                }
+                ui.label(crate::localization::text("Input"));
+                ui.label(app.recorder.as_ref().map_or(crate::localization::text("opened on first record or monitor").to_string(), |r| {
+                    crate::localized_format!("{} · {} Hz · {} ch", r.device_name, r.sample_rate, r.channels)
+                }));
+                ui.end_row();
+                ui.label(crate::localization::text("Session rate"));
+                let sr = app.engine.session().sample_rate.hz();
+                let note = app
+                    .player
+                    .as_ref()
+                    .filter(|p| !p.silent && p.device_rate != sr)
+                    .map_or(String::new(), |_| crate::localization::text(" (resampled to the device rate)").to_string());
+                ui.label(crate::localized_format!("{sr} Hz{note}", sr = sr, note = note));
+                ui.end_row();
+            });
+            ui.label(
+                egui::RichText::new(crate::localization::text(
+                    "The mix adapts to the device buffer (down to 32-128 samples on ASIO) for low-latency live guitar monitoring.",
+                ))
+                .small()
+                .color(t.text_dim),
+            );
+            if let Some(p) = &app.player
+                && !p.silent
+                && p.device_rate > 0
+                && let Some(buf) = p.device_buffer_running.or(p.device_buffer)
+            {
+                let rt_ms = (f64::from(buf) * 2.0 / f64::from(p.device_rate)) * 1000.0;
+                ui.label(
+                    egui::RichText::new(format!("Estimated round-trip buffer latency: {rt_ms:.2} ms ({buf} samples @ {} Hz)", p.device_rate))
+                        .small()
+                        .color(t.accent),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(crate::localization::text("Recording Latency Offset (ms):"));
+                let mut ms = f32::from(draft.recording_offset_tenths_ms as i16) * 0.1;
+                if ui.add(egui::DragValue::new(&mut ms).range(-50.0..=50.0).speed(0.1).fixed_decimals(1).suffix(" ms")).changed() {
+                    draft.recording_offset_tenths_ms = (ms * 10.0).round() as i32;
+                }
+                if draft.recording_offset_tenths_ms != 0 && ui.small_button("Reset").clicked() {
+                    draft.recording_offset_tenths_ms = 0;
+                }
+            });
+            ui.horizontal(|ui| {
+                let midi_out_label = ui.label(crate::localization::text("External MIDI Output:"));
+                let cur_out = draft.midi_out_port.as_deref().unwrap_or("None");
+                let combo = egui::ComboBox::from_id_salt("pe-midi-out").selected_text(cur_out).show_ui(ui, |ui| {
+                    if ui.selectable_label(draft.midi_out_port.is_none(), "None").clicked() {
+                        draft.midi_out_port = None;
+                    }
+                    for port in soundcraft_playback::midi_out::MidiOutHub::list_ports() {
+                        let sel = draft.midi_out_port.as_deref() == Some(port.as_str());
+                        if ui.selectable_label(sel, &port).clicked() {
+                            draft.midi_out_port = Some(port);
+                        }
+                    }
+                });
+                combo.response.labelled_by(midi_out_label.id);
+                crate::widgets::checkbox(ui, &mut draft.midi_clock_out, crate::localization::text("Send MIDI Clock (24 PPQN)"));
+            });
+            let mut dc = app.engine.session().edit.delay_compensation;
+            if crate::widgets::checkbox(ui, &mut dc, crate::localization::text("Delay compensation")).changed() {
+                let _ = app.run("options.delay_compensation", json!({"value": dc}));
+            }
+            if ui.button(crate::localization::text("Reconnect audio device")).clicked() {
+                app.reconnect_audio();
+            }
+            ui.separator();
+            midi_inputs(app, ui);
         });
     });
     if refresh {

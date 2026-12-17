@@ -1,3 +1,20 @@
+# SoundCraft ASIO Edition v1.2 — Release Notes
+
+## What's New in v1.2
+
+- **Modular Rack & Beat Workstation (`Ctrl+Shift+R` / Top-Bar `Rack & Beats` Button)**:
+  - **Device Rack & 32 Macro Controls**: Horizontal tactile rack strip for any track's Instrument + Insert chain (Stock DSP, VST3, CLAP, and Portal plugins) with bypass, native plugin UI launch, inline scrollable quick parameters, move/copy/remove, **32 Macros** (Bank A 1–16 / Bank B 17–32, Dial or Switch mode, click-to-map onto any stock/VST3/CLAP parameter), curated Starter Racks, inline `+ Add Device` browser, and portable **`.scrack.json` Rack Presets** (`rack.save_preset` / `rack.load_preset`).
+  - **Polyrhythmic Step Sequencer & 16-Pad Hybrid Drum Rack (`drum_rack`)**: New pure-Rust 16-pad velocity-sensitive drum sampler/synthesizer (MIDI notes 36–51, per-pad `.wav`/`.flac`/`.aiff` sample loading or synthesized drum core, level/pan/tune/decay/filter/drive, choke groups 1–4, live hit flash) paired with a multi-lane polyrhythmic Step Sequencer (independent per-lane length, rate, direction, Euclidean quick-fill, per-step velocity, probability/chance, ratchets 1x–4x, micro-timing, gate, pitch offset, swing, live audition, and 1-click **Commit Pattern to Timeline** via `rack.commit_pattern`).
+  - **MIDI Generators & Transformations (`rack.midi_generate`)**: Scale-aware Euclidean, Arpeggio, Chords, and Bassline generators plus Snap-to-Scale, Humanize, Reverse, Double-Time, and Half-Time transformations.
+  - **Parallel Chains, Rack Modulators & Rear-Panel Patchbay**: 1-click Parallel FX Split (`Dry / Crush / Space`) and Layered Instrument Racks (`rack.create_parallel_chains`) with chain mixer and key-zone splits; 4 real-time **Rack Modulators** (Sine/Tri/Saw/Square/S&H LFO, Envelope Follower, 8-Step Modulator) targeting any Stock/VST3/CLAP parameter; plus a visual **Rear-Panel Patchbay** with color-coded virtual cables (Audio, MIDI, Sidechain, Modulation) and inline sidechain patching.
+  - **Two New Utility & Dynamics DSP Plugins**: **`Rack Utility & Modulator`** (`rack_utility` — automatable gain staging, Mid/Side width, mono-bass crossover, L/R polarity invert, DC block, LFO tremolo) and **`Transient Shaper & Clipper`** (`transient_shaper` — dual-envelope Attack/Sustain designer with Soft/Hard Clipper ceiling).
+  - **Quantized Clip & Scene Launcher Grid + Retrospective MIDI Capture**: Tracks x 8 Scenes looping matrix with Launch Quantization (`Free`, `1/4`, `1/2`, `1 Bar`, `2 Bars`), per-slot Follow Actions (`Loop`, `Next`, `Prev`, `Random`, `Stop`), live **Record Performance to Arrangement** (`rack.commit_scene_recording`), and an always-on lock-free **Retrospective MIDI Capture** ring buffer (`rack.capture_retrospective`) that recovers recent MIDI playing even when Record was not armed.
+- **Built-in Open-Source Plugin Portal (SWTDR34MZ / P0RT4L Integration)**:
+  - Integrated directly inside SoundCraft via the top-bar **Plugin Portal** button, **Window > Plugin Portal**, **Studio Tools > Plugin Portal**, and inside the Rack's **`+ Add Device`** drawer.
+  - Live release catalog sync (`https://swtdr34mz-afk.github.io/releases.json`, with a 49-plugin offline fallback covering Synths, Drum Machines, and FX), keyword search, category/update filters, safe zip-slip-protected background installation into `%LOCALAPPDATA%\Programs\Common\VST3\SoundCraft-Portal` (no admin rights required), automatic VST3 rescanning, and **1-click `Load to Rack` / `Add FX to Track`** with instant on-demand bundle loading.
+
+---
+
 # SoundCraft ASIO Edition v1.1 — Release Notes
 
 ## What's New in v1.1
