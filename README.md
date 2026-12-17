@@ -56,6 +56,7 @@
 > last week. If you make things, you're one of us. **[Come say hi on Discord](https://discord.gg/artcraft).**
 
 <p align="center">
+  <a href="#soundcraft-asio-edition-v11-v13">ASIO Edition (v1.1–v1.3)</a> ·
   <a href="#what-it-does">What it does</a> ·
   <a href="#getting-started">Getting started</a> ·
   <a href="#for-agents-and-scripts">Agents &amp; scripts</a> ·
@@ -65,6 +66,40 @@
   <a href="#the-crafting-apps">The Crafting Apps</a> ·
   <a href="#license-and-credits">License</a>
 </p>
+
+<a id="soundcraft-asio-edition-v11-v13"></a>
+## SoundCraft ASIO Edition (v1.1 – v1.3): Developed Above Base SoundCraft
+
+This repository ([TheEdgeOfFear/artcraft_soundcraft_expanded](https://github.com/TheEdgeOfFear/artcraft_soundcraft_expanded)) expands upstream **SoundCraft v0.21.0** (`storytold/soundcraft`) with native Windows Steinberg ASIO support, low-latency guitar/metal DSP, hardware control surface integration, a Modular Rack & Beat Workstation, an integrated Open-Source Plugin Portal, and **LoopCraft Studio** (`storytold/loopcraft`).
+
+> See [RELEASE_NOTES.md](RELEASE_NOTES.md), [SOUNDCRAFT-ASIO-FEATURES.md](SOUNDCRAFT-ASIO-FEATURES.md), and [GitHub Releases](https://github.com/TheEdgeOfFear/artcraft_soundcraft_expanded/releases) for full details and portable Windows x86_64 binaries (`.\build-asio.ps1`).
+
+### Foundation & v1.1 — Windows ASIO Engine, Guitar/Metal Suite & Full Routing
+- **Native Windows Steinberg ASIO (`cpal/asio`) & Full-Duplex Fix**: Single-instance ASIO drivers reuse the active `cpal::Device` handle so live input monitoring and recording run concurrently with ASIO playback (down to 64–128 samples), paired with a persistent **Recording Latency Offset** (`-50.0` to `+50.0 ms`), live latency readout, and dynamic discovery of up to 64 hardware input channels.
+- **Stock Guitar & Metal DSP Suite (`soundcraft-dsp`)**:
+  - `neural_amp`: Clean-room pure-Rust `.nam` JSON WaveNet and LSTM neural amp inference (Tone3000-compatible) with built-in tube amp fallback.
+  - `cab_ir`: Dual `.wav` Guitar Cab IR Loader with phase invert, `0–5 ms` micro-delay alignment, HPF/LPF filters, and synthesized 4x12 cab IR.
+  - `metal_gate`: Sub-millisecond tight noise gate with hysteresis and external DI sidechain keying.
+  - `tuner`: Lock-free YIN extended-range tuner down to `28 Hz` (7/8-string guitars and 5-string bass).
+  - `phase_align`: Fractional sample delay, L/R polarity invert, Mid/Side width, and mono-bass crossover.
+- **True External Sidechain & Direct MIDI-to-Plugin Routing**: Activated VST3 auxiliary input bus 1 (`kAux`) with lock-free sidechain execution (`mix.insert_sidechain`), MIDI activity metering, 16-channel `IMidiMapping` + Program Change forwarding for live MIDI Learn, drag-and-drop Insert/Send moving & duplication across tracks, **Behringer X-Touch One / MCU** hardware control surface support, 24-PPQN external MIDI Clock + output routing, 1-click Metal routing templates (`session.metal_template`), and an undockable second-monitor Mix window (`Ctrl+Shift+=`).
+- **Live Preferences & Setup Dialogs**: Activated all 230 controls across Preferences, automatic timed Session Auto Backup, Disk Allocation, Peripherals, MIDI Studio/Clock/Filter, Analog Saturation & Delay Comp Mix views, and MIDI Drum Maps.
+
+### v1.2 — Modular Rack & Beat Workstation + Open-Source Plugin Portal
+- **Modular Rack & Beat Workstation (`Ctrl+Shift+R` / Top-Bar `Rack & Beats`)**:
+  - **Device Rack & 32 Macros**: Horizontal rack strip chaining Stock DSP, VST3, CLAP, and Portal plugins with bypass, native plugin UI launch, inline quick sliders, Starter Racks, **32 Macros** (Bank A/B, Dial/Switch mode, click-to-map onto any parameter), and portable `.scrack.json` presets (`rack.save_preset` / `rack.load_preset`).
+  - **Polyrhythmic Step Sequencer & 16-Pad Hybrid Drum Rack (`drum_rack`)**: 16 velocity-sensitive pads (`MIDI 36–51`, `.wav`/`.flac` loading or synthesized drum core, 4 choke groups), polyrhythmic multi-lane Step Sequencer (per-step velocity, chance, 1x–4x ratchets, micro-timing, gate, pitch offset, swing, Euclidean quick-fill), and **MIDI Generators & Transformations** (`rack.midi_generate`).
+  - **Parallel Chains, 4 Modulators, Rear-Panel Patchbay & Clip Launcher**: Parallel FX Split & Layered Instrument Racks (`rack.create_parallel_chains`), 4 real-time LFO/Envelope/Step modulators, visual Rear-Panel Patchbay, two new DSP plugins (`rack_utility` and `transient_shaper`), Tracks x 8 Scenes quantized Clip Launcher with Follow Actions, and always-on **Retrospective MIDI Capture** (`rack.capture_retrospective`).
+- **Built-in Open-Source Plugin Portal (`plugin_portal.rs`)**: Live catalog sync (`50+` free VST3/CLAP synths, drum machines, and FX from SWTDR34MZ / P0RT4L), 1-click zip-slip-safe install/update/remove to `%LOCALAPPDATA%\Programs\Common\VST3\SoundCraft-Portal` (no admin rights required), automatic VST3 rescan, and 1-click **Load to Rack / Add FX to Track**.
+
+### v1.3 Enhanced — Unified LoopCraft Studio, SFZ Player, Core Library & Loop Slicer
+- **Unified LoopCraft Studio (`storytold/loopcraft`, `Ctrl+Shift+L` / Top-Bar `LoopCraft`)**:
+  - Embeds LoopCraft's Channel Rack, Piano Roll (slides, portamento, ghost notes, chord/scale stamps), Playlist, Mixer (33 FX, PDC, sidechain), 13 built-in instruments (including SoundFont 2 `.sf2` player), and 4 demo songs inside SoundCraft (second-monitor window or docked).
+  - **Zero-Allocation Single-ASIO Audio Bridge (`loopcraft_studio`)**: Streams LoopCraft directly through SoundCraft's single Windows ASIO audio callback with lockstep Play/Stop & BPM sync and shared Plugin Portal VST3 folder scanning.
+  - **SoundCraft <-> LoopCraft Bridges**: 1-click **Send Pattern MIDI -> SoundCraft**, **Send Song MIDI -> SoundCraft**, **Print Audio -> SoundCraft Timeline**, **Print Stems -> SoundCraft** (per-insert offline stem rendering onto separate SoundCraft Stereo Audio tracks), and **Load Convolver IR (.wav)...** onto LoopCraft mixer inserts.
+- **Built-In Clean-Room SFZ Multisample Player (`sfz_player`)**: Pure-Rust `.sfz` parser (`<control>`, `<global>`, `<group>`, `<region>`, key/velocity splits, note names, loop modes) and 32-voice allocation-free playback engine with lock-free bank loading (`Load .sfz...`) and built-in warm tine/electric-piano fallback tone.
+- **Core Library Preset Browser (32 Factory Presets)**: Searchable, category-filtered preset drawer (`Bass`, `Leads`, `Pads & Keys`, `Drums & Beats`, `Guitar & Metal`, `FX Chains`, `Mastering`) with 1-click **Load** and **Audition**.
+- **Transient Loop Slicer & Groove Pool**: Chop `.wav`/`.flac`/`.mp3`/`.ogg` audio loops by detected transients (`loopcraft_dsp::onsets` + BPM estimate) or Equal 16 across choke-grouped pads on `drum_rack` with 1-click Auto-Fill 16-Step Pattern, plus a 9-template **Groove & Swing Pool** for Step Sequencer lanes and SoundCraft MIDI clips.
 
 ## What it does
 
