@@ -56,6 +56,16 @@ pub enum McuEvent {
     Right,
     Zoom,
     Scrub,
+    /// MCU Function key `1..=8` (F1 = Note `0x36` .. F8 = Note `0x3D`).
+    FnKey(u8),
+}
+
+/// Raw MIDI packet received from an MCU surface, paired with its standard decoded [`McuEvent`]
+/// (if any) so custom user bindings can inspect or override any physical control 1:1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct McuPacket {
+    pub raw: [u8; 3],
+    pub event: Option<McuEvent>,
 }
 
 /// Live DAW state pushed back to the X-Touch One (motorized fader, LEDs, meter, scribble strip,
@@ -218,6 +228,7 @@ pub fn decode_midi(msg: &[u8]) -> Option<McuEvent> {
                 0x30 => Some(McuEvent::ChannelLeft),
                 0x31 => Some(McuEvent::ChannelRight),
                 0x32 => Some(McuEvent::MasterToggle),
+                0x36..=0x3D => Some(McuEvent::FnKey(d1 - 0x36 + 1)),
                 0x4A => Some(McuEvent::Read),
                 0x4B => Some(McuEvent::Write),
                 0x4D => Some(McuEvent::Touch),
@@ -243,6 +254,55 @@ pub fn decode_midi(msg: &[u8]) -> Option<McuEvent> {
             }
         }
         0x80 if d1 == 0x68 || d1 == 0x70 => Some(McuEvent::FaderTouch(false)),
+        _ => None,
+    }
+}
+
+/// Human-readable MCU button name for a channel-1 Note On (`0x90`), if known.
+pub fn mcu_button_name(status: u8, d1: u8) -> Option<&'static str> {
+    if status & 0xF0 != 0x90 {
+        return None;
+    }
+    match d1 & 0x7F {
+        0x00 => Some("MCU Rec"),
+        0x08 => Some("MCU Solo"),
+        0x10 => Some("MCU Mute"),
+        0x18 => Some("MCU Select"),
+        0x20 => Some("MCU V-Pot Press"),
+        0x2E => Some("MCU Bank Left"),
+        0x2F => Some("MCU Bank Right"),
+        0x30 => Some("MCU Channel Left"),
+        0x31 => Some("MCU Channel Right"),
+        0x32 => Some("MCU Master"),
+        0x36 => Some("MCU F1"),
+        0x37 => Some("MCU F2"),
+        0x38 => Some("MCU F3"),
+        0x39 => Some("MCU F4"),
+        0x3A => Some("MCU F5"),
+        0x3B => Some("MCU F6"),
+        0x3C => Some("MCU F7"),
+        0x3D => Some("MCU F8"),
+        0x4A => Some("MCU Read"),
+        0x4B => Some("MCU Write"),
+        0x4D => Some("MCU Touch"),
+        0x4E => Some("MCU Latch"),
+        0x50 => Some("MCU Save"),
+        0x51 => Some("MCU Undo"),
+        0x54 => Some("MCU Marker"),
+        0x55 => Some("MCU Nudge"),
+        0x56 => Some("MCU Cycle"),
+        0x59 => Some("MCU Click"),
+        0x5B => Some("MCU Rewind"),
+        0x5C => Some("MCU Fast Forward"),
+        0x5D => Some("MCU Stop"),
+        0x5E => Some("MCU Play"),
+        0x5F => Some("MCU Record"),
+        0x60 => Some("MCU Up"),
+        0x61 => Some("MCU Down"),
+        0x62 => Some("MCU Left"),
+        0x63 => Some("MCU Right"),
+        0x64 => Some("MCU Zoom"),
+        0x65 => Some("MCU Scrub"),
         _ => None,
     }
 }
@@ -292,13 +352,13 @@ pub struct McuStatus {
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod native {
     use super::{
-        Arc, McuEvent, McuFeedback, McuStatus, Mutex, PoisonError, VecDeque, db_to_fader_u14, decode_midi, is_mcu_port, mcu_digit_char,
+        Arc, McuEvent, McuFeedback, McuPacket, McuStatus, Mutex, PoisonError, VecDeque, db_to_fader_u14, decode_midi, is_mcu_port, mcu_digit_char,
         pan_to_vpot_led, peak_to_mcu_meter, scribble_sysex,
     };
     use midir::{Ignore, MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 
     pub struct McuSurface {
-        queue: Arc<Mutex<VecDeque<McuEvent>>>,
+        queue: Arc<Mutex<VecDeque<McuPacket>>>,
         in_conn: Option<(String, MidiInputConnection<()>)>,
         out_conn: Option<(String, MidiOutputConnection)>,
         last_sent: Option<McuFeedback>,
@@ -391,11 +451,16 @@ mod native {
                 &port,
                 "soundcraft-mcu-in",
                 move |_stamp, msg, _| {
-                    if let Some(ev) = decode_midi(msg) {
-                        let mut guard = q.lock().unwrap_or_else(PoisonError::into_inner);
-                        if guard.len() < 256 {
-                            guard.push_back(ev);
-                        }
+                    let Some(&status) = msg.first() else { return };
+                    // Skip realtime/SysEx status bytes (`0xF0..=0xFF`); keep channel messages.
+                    if status >= 0xF0 {
+                        return;
+                    }
+                    let raw = [status, msg.get(1).copied().unwrap_or(0) & 0x7F, msg.get(2).copied().unwrap_or(0) & 0x7F];
+                    let event = decode_midi(msg);
+                    let mut guard = q.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.len() < 256 {
+                        guard.push_back(McuPacket { raw, event });
                     }
                 },
                 (),
@@ -421,8 +486,14 @@ mod native {
             }
         }
 
-        /// Drains all incoming events received since the last call.
+        /// Drains all incoming decoded events received since the last call.
         pub fn drain(&mut self, out: &mut Vec<McuEvent>) {
+            let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            out.extend(guard.drain(..).filter_map(|p| p.event));
+        }
+
+        /// Drains all incoming raw MIDI packets paired with their decoded [`McuEvent`].
+        pub fn drain_packets(&mut self, out: &mut Vec<McuPacket>) {
             let mut guard = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
             out.extend(guard.drain(..));
         }
@@ -503,7 +574,7 @@ mod native {
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
 mod native {
-    use super::{McuEvent, McuFeedback, McuStatus};
+    use super::{McuEvent, McuFeedback, McuPacket, McuStatus};
 
     #[derive(Default)]
     pub struct McuSurface;
@@ -521,6 +592,7 @@ mod native {
         }
         pub fn sync_ports(&mut self, _: bool, _: Option<&str>, _: Option<&str>) {}
         pub fn drain(&mut self, _: &mut Vec<McuEvent>) {}
+        pub fn drain_packets(&mut self, _: &mut Vec<McuPacket>) {}
         pub fn send_feedback(&mut self, _: &McuFeedback) {}
     }
 }
@@ -529,7 +601,7 @@ pub use native::McuSurface;
 
 #[cfg(test)]
 mod tests {
-    use super::{McuEvent, db_to_fader_u14, decode_midi, fader_u14_to_db, format_scribble, is_mcu_port, scribble_sysex};
+    use super::{McuEvent, db_to_fader_u14, decode_midi, fader_u14_to_db, format_scribble, is_mcu_port, mcu_button_name, scribble_sysex};
 
     #[test]
     fn fader_taper_round_trips_unity_and_endpoints() {
@@ -553,6 +625,9 @@ mod tests {
         assert_eq!(decode_midi(&[0xB0, 0x10, 0x43]), Some(McuEvent::VPot(-3)));
         assert_eq!(decode_midi(&[0xB0, 0x3C, 0x01]), Some(McuEvent::Jog(1)));
         assert_eq!(decode_midi(&[0xB0, 0x3C, 0x41]), Some(McuEvent::Jog(-1)));
+        assert_eq!(decode_midi(&[0x90, 0x36, 0x7F]), Some(McuEvent::FnKey(1)));
+        assert_eq!(decode_midi(&[0x90, 0x3D, 0x7F]), Some(McuEvent::FnKey(8)));
+        assert_eq!(mcu_button_name(0x90, 0x36), Some("MCU F1"));
         assert!(matches!(decode_midi(&[0xE0, 0x00, 0x60]), Some(McuEvent::FaderDb(db)) if db.abs() < 0.1));
     }
 

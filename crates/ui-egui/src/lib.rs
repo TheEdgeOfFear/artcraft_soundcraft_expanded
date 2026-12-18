@@ -215,6 +215,9 @@ pub struct UiState {
     pub control_surface_in: Option<String>,
     /// Optional manual MIDI output port override for the MCU control surface.
     pub control_surface_out: Option<String>,
+    /// User-defined MIDI / control-surface button-to-command assignments (Preferences › MIDI).
+    #[serde(default)]
+    pub control_surface_bindings: Vec<control_surface::ControlSurfaceBinding>,
 }
 
 impl Default for UiState {
@@ -294,6 +297,7 @@ impl Default for UiState {
             control_surface_auto: true,
             control_surface_in: None,
             control_surface_out: None,
+            control_surface_bindings: Vec::new(),
         }
     }
 }
