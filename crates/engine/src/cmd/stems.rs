@@ -1,10 +1,10 @@
 //! Local offline stem separation (`audio.separate_stems`) and multi-plugin FX Chains
 //! (`mix.fx_chain_save`, `mix.fx_chain_load`).
 
-use super::{CommandSpec, bad, has_selection, has_tracks, str_param, tracks_required};
-use crate::{Engine, EngineError, Result, cmd};
+use super::{bad, has_selection, has_tracks, str_param, tracks_required, CommandSpec};
+use crate::{cmd, Engine, EngineError, Result};
 use craft_audio::AudioBuffer;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use soundcraft_model::{ChannelFormat, Clip, ClipContent, FileFormat, Insert, TrackId, TrackKind};
 
 const FX_CHAIN_FORMAT: &str = "soundcraft-fx-chain";
@@ -66,18 +66,21 @@ pub fn extract_target_clip_audio(e: &Engine, track_opt: Option<TrackId>) -> Resu
     }
     let src_audio = s.pool.get(*source).ok_or_else(|| bad("audio.separate_stems", "source audio is not loaded"))?;
     let off = usize::try_from((*offset).max(0)).unwrap_or(0);
-    let ch_count = src_audio.buffer.channels.len().clamp(1, 2);
-    let mut planar = vec![vec![0.0f32; len]; ch_count];
-    for (c, dst) in planar.iter_mut().enumerate().take(ch_count) {
-        if let Some(ch_data) = src_audio.channel(c) {
-            let end = (off + len).min(ch_data.len());
-            if off < end {
-                let n = end - off;
-                dst[..n].copy_from_slice(&ch_data[off..end]);
-            }
+    let mut planar =
+        soundcraft_mix::source_span(src_audio, off, len).map_err(|err| bad("audio.separate_stems", format!("could not read clip audio: {err}")))?;
+    if planar.is_empty() {
+        return Err(bad("audio.separate_stems", "source audio has no channels"));
+    }
+    if planar.len() > 2 {
+        planar.truncate(2);
+    }
+    for ch in &mut planar {
+        if ch.len() < len {
+            ch.resize(len, 0.0);
         }
     }
-    Ok((clip.name.clone(), clip.start, planar, src_audio.buffer.sample_rate))
+    let sr = if src_audio.buffer.sample_rate > 0 { src_audio.buffer.sample_rate } else { s.sample_rate.hz() };
+    Ok((clip.name.clone(), clip.start, planar, sr))
 }
 
 fn separate_stems(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -201,4 +204,55 @@ fn load_fx_chain(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"tracks": tracks.len(), "name": chain.name, "plugins": chain.inserts.iter().flatten().count()}))
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use soundcraft_model::{Session, SourceId};
+
+    #[test]
+    fn separate_stems_decodes_disk_streamed_source() {
+        let sr = 48_000u32;
+        let len = 8_192usize;
+        let ch: Vec<f32> = (0..len).map(|i| 0.5 * (2.0 * std::f32::consts::PI * 220.0 * i as f32 / sr as f32).sin()).collect();
+        let wav_bytes = craft_audio::encode(
+            &AudioBuffer { sample_rate: sr, channels: vec![ch.clone(), ch] },
+            &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Int16),
+        )
+        .expect("encode wav");
+        let dir = std::env::temp_dir().join(format!("soundcraft-stem-stream-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let wav_path = dir.join("streamed.wav");
+        std::fs::write(&wav_path, &wav_bytes).expect("write wav");
+
+        let streamed = soundcraft_mix::open_streamed(&wav_path, sr, 0).expect("open_streamed").expect("wav should stream");
+        assert!(streamed.buffer.channels.iter().all(Vec::is_empty), "streamed source keeps no PCM in RAM");
+
+        let mut s = Session::default();
+        let tid = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some("Song"));
+        let src_id = SourceId(s.alloc());
+        s.pool.insert(src_id, streamed);
+        let cid = s.new_clip_id();
+        crate::edit::place_clip(&mut s, tid, Clip::audio(cid, "Song", src_id, 0, 0, len as i64));
+        s.edit.selected_tracks = vec![tid];
+
+        let mut engine = Engine::new(s);
+        let res = engine.execute("audio.separate_stems", &json!({"mode": "builtin"})).expect("separate_stems");
+        let stems = res["stems"].as_array().expect("stems array");
+        assert_eq!(stems.len(), 4);
+
+        let mut total_energy = 0.0f32;
+        for stem in stems {
+            let st_tid = TrackId(stem["track"].as_u64().expect("track id"));
+            let tr = engine.session().track(st_tid).expect("stem track");
+            let clip = tr.clips().first().expect("stem clip");
+            let ClipContent::Audio { source, .. } = &clip.content else { panic!("expected audio clip") };
+            let audio = engine.session().pool.get(*source).expect("stem source");
+            let peak = audio.buffer.channels[0].iter().map(|v| v.abs()).fold(0.0f32, f32::max);
+            total_energy += peak;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(total_energy > 0.2, "separated stems from a disk-streamed source must not be silent (total peak={total_energy})");
+    }
 }
